@@ -1,0 +1,354 @@
+{
+  "rule": "Post-hoc sensitivity analysis, decided after the ablation results were seen; report-only. combined_vsmec_val = combined re-trained with the same train data and config, with checkpoint selection and early stopping on VSMEC validation only. Its result under the ablation rule is reported for context; the ablation verdict stays the main result.",
+  "load_note": "transformers 5.3 saves PhoBERT's LayerNorm tensors under the checkpoint's legacy names (gamma/beta) and load_best_model_at_end restores the best checkpoint with a raw load_state_dict, which skips all 50 of them: the model keeps the LayerNorm of the last epoch trained. The first ablation run (archived in reports/ablation_run1_layernorm_bug/) was tested that way; trainer.reload_best now reloads the best checkpoint through from_pretrained, which maps the legacy names. `*_as_loaded` scores measure the bug.",
+  "ablation_verdict": false,
+  "same_rule_post_hoc": false,
+  "scenarios": {
+    "real_only": {
+      "seeds_done": [
+        42,
+        43,
+        44
+      ],
+      "test": {
+        "accuracy": {
+          "mean": 0.6685906685906685,
+          "std": 0.007947432247166103,
+          "values": [
+            0.6594516594516594,
+            0.6724386724386724,
+            0.6738816738816739
+          ]
+        },
+        "f1_macro": {
+          "mean": 0.6521187161843108,
+          "std": 0.00881481313028174,
+          "values": [
+            0.6422929276115991,
+            0.6593319016946344,
+            0.6547313192466989
+          ]
+        },
+        "f1_weighted": {
+          "mean": 0.6689224242570372,
+          "std": 0.00829253036345737,
+          "values": [
+            0.6593504706513404,
+            0.6739305225506397,
+            0.6734862795691313
+          ]
+        }
+      },
+      "synthetic_test": {
+        "accuracy": {
+          "mean": 0.5515463917525774,
+          "std": 0.01804123711340206,
+          "values": [
+            0.5644329896907216,
+            0.5592783505154639,
+            0.5309278350515464
+          ]
+        },
+        "f1_macro": {
+          "mean": 0.4958087482554913,
+          "std": 0.029991104553925327,
+          "values": [
+            0.506208929988644,
+            0.5192153614511191,
+            0.4620019533267108
+          ]
+        },
+        "f1_weighted": {
+          "mean": 0.5043212791785415,
+          "std": 0.028941071877946586,
+          "values": [
+            0.5142404097610881,
+            0.5269985331291648,
+            0.4717248946453717
+          ]
+        }
+      }
+    },
+    "combined": {
+      "seeds_done": [
+        42,
+        43,
+        44
+      ],
+      "test": {
+        "accuracy": {
+          "mean": 0.6522366522366523,
+          "std": 0.01145346887906746,
+          "values": [
+            0.6608946608946609,
+            0.6565656565656566,
+            0.6392496392496393
+          ]
+        },
+        "f1_macro": {
+          "mean": 0.6244091915622457,
+          "std": 0.010823587640609098,
+          "values": [
+            0.6334477326235449,
+            0.6273651221008886,
+            0.6124147199623036
+          ]
+        },
+        "f1_weighted": {
+          "mean": 0.6507334761117356,
+          "std": 0.012877649149455614,
+          "values": [
+            0.6602582675682106,
+            0.655860094914758,
+            0.6360820658522381
+          ]
+        }
+      },
+      "synthetic_test": {
+        "accuracy": {
+          "mean": 0.9381443298969072,
+          "std": 0.006818946678001498,
+          "values": [
+            0.9432989690721649,
+            0.9407216494845361,
+            0.9304123711340206
+          ]
+        },
+        "f1_macro": {
+          "mean": 0.9372014653344769,
+          "std": 0.00658558943395178,
+          "values": [
+            0.942434197189511,
+            0.9393635799387356,
+            0.929806618875184
+          ]
+        },
+        "f1_weighted": {
+          "mean": 0.9380526613417131,
+          "std": 0.006623245332279503,
+          "values": [
+            0.943258679381033,
+            0.9403014984513393,
+            0.930597806192767
+          ]
+        }
+      }
+    },
+    "combined_vsmec_val": {
+      "seeds_done": [
+        42,
+        43,
+        44
+      ],
+      "test": {
+        "accuracy": {
+          "mean": 0.6488696488696489,
+          "std": 0.022555794300516317,
+          "values": [
+            0.6522366522366523,
+            0.6695526695526696,
+            0.6248196248196248
+          ]
+        },
+        "f1_macro": {
+          "mean": 0.6300903906323941,
+          "std": 0.023797288760310325,
+          "values": [
+            0.6250114921155537,
+            0.6560171130267171,
+            0.6092425667549115
+          ]
+        },
+        "f1_weighted": {
+          "mean": 0.6498841076285439,
+          "std": 0.018478442520957074,
+          "values": [
+            0.6526578693859595,
+            0.6668188675684183,
+            0.6301755859312539
+          ]
+        }
+      },
+      "synthetic_test": {
+        "accuracy": {
+          "mean": 0.9329896907216495,
+          "std": 0.01804123711340206,
+          "values": [
+            0.9407216494845361,
+            0.9458762886597938,
+            0.9123711340206185
+          ]
+        },
+        "f1_macro": {
+          "mean": 0.9323722771087116,
+          "std": 0.0175989685983596,
+          "values": [
+            0.940377983326121,
+            0.9445451835400238,
+            0.9121936644599901
+          ]
+        },
+        "f1_weighted": {
+          "mean": 0.9330951743335426,
+          "std": 0.017577029222327654,
+          "values": [
+            0.9410862108771904,
+            0.9452569905417969,
+            0.9129423215816405
+          ]
+        }
+      },
+      "test_as_loaded": {
+        "accuracy": {
+          "mean": 0.6488696488696488,
+          "std": 0.020627014566995214,
+          "values": [
+            0.6536796536796536,
+            0.6666666666666666,
+            0.6262626262626263
+          ]
+        },
+        "f1_macro": {
+          "mean": 0.629856826420884,
+          "std": 0.021342169433194964,
+          "values": [
+            0.6256889680266501,
+            0.6529754867410605,
+            0.6109060244949414
+          ]
+        },
+        "f1_weighted": {
+          "mean": 0.6497267852302494,
+          "std": 0.016603736535868618,
+          "values": [
+            0.6539142955035295,
+            0.6638358889535735,
+            0.6314301712336452
+          ]
+        }
+      },
+      "synthetic_test_as_loaded": {
+        "accuracy": {
+          "mean": 0.9338487972508591,
+          "std": 0.01899771854595874,
+          "values": [
+            0.9407216494845361,
+            0.9484536082474226,
+            0.9123711340206185
+          ]
+        },
+        "f1_macro": {
+          "mean": 0.9333202281880245,
+          "std": 0.018628942236266984,
+          "values": [
+            0.940377983326121,
+            0.9473890367779626,
+            0.9121936644599901
+          ]
+        },
+        "f1_weighted": {
+          "mean": 0.9340309582337324,
+          "std": 0.01859358830942487,
+          "values": [
+            0.9410862108771904,
+            0.9480643422423665,
+            0.9129423215816405
+          ]
+        }
+      }
+    }
+  },
+  "per_seed": {
+    "42": {
+      "minus_real_only": {
+        "accuracy": -0.007215007215007119,
+        "f1_macro": -0.017281435496045328,
+        "f1_weighted": -0.00669260126538096
+      },
+      "minus_combined": {
+        "accuracy": -0.008658008658008587,
+        "f1_macro": -0.008436240507991188,
+        "f1_weighted": -0.007600398182251111
+      }
+    },
+    "43": {
+      "minus_real_only": {
+        "accuracy": -0.0028860028860028253,
+        "f1_macro": -0.0033147886679173455,
+        "f1_weighted": -0.007111654982221327
+      },
+      "minus_combined": {
+        "accuracy": 0.012987012987012991,
+        "f1_macro": 0.028651990925828486,
+        "f1_weighted": 0.010958772653660298
+      }
+    },
+    "44": {
+      "minus_real_only": {
+        "accuracy": -0.04906204906204903,
+        "f1_macro": -0.04548875249178741,
+        "f1_weighted": -0.04331069363787743
+      },
+      "minus_combined": {
+        "accuracy": -0.01443001443001446,
+        "f1_macro": -0.003172153207392059,
+        "f1_weighted": -0.005906479920984253
+      }
+    }
+  },
+  "checkpoint_selection": {
+    "42": {
+      "combined_best_epoch": 10.0,
+      "best_epoch": 6.0,
+      "pooled_pick_epoch": 6.0,
+      "vsmec_f1_at_best_epoch": 0.5909391777429648,
+      "vsmec_f1_at_pooled_pick_epoch": 0.5909391777429648
+    },
+    "43": {
+      "combined_best_epoch": 5.0,
+      "best_epoch": 6.0,
+      "pooled_pick_epoch": 5.0,
+      "vsmec_f1_at_best_epoch": 0.6041402454855638,
+      "vsmec_f1_at_pooled_pick_epoch": 0.6005349547821266
+    },
+    "44": {
+      "combined_best_epoch": 4.0,
+      "best_epoch": 3.0,
+      "pooled_pick_epoch": 6.0,
+      "vsmec_f1_at_best_epoch": 0.5886565171201024,
+      "vsmec_f1_at_pooled_pick_epoch": 0.5869791500175312
+    }
+  },
+  "best_checkpoint_load": {
+    "42": {
+      "best_epoch": 6.0,
+      "epochs_run": 10.0,
+      "fixed_minus_as_loaded": {
+        "accuracy": -0.0014430014430013571,
+        "f1_macro": -0.000677475911096348,
+        "f1_weighted": -0.001256426117570042
+      },
+      "predictions_changed": 2
+    },
+    "43": {
+      "best_epoch": 6.0,
+      "epochs_run": 10.0,
+      "fixed_minus_as_loaded": {
+        "accuracy": 0.0028860028860029363,
+        "f1_macro": 0.003041626285656518,
+        "f1_weighted": 0.0029829786148448667
+      },
+      "predictions_changed": 3
+    },
+    "44": {
+      "best_epoch": 3.0,
+      "epochs_run": 7.0,
+      "fixed_minus_as_loaded": {
+        "accuracy": -0.0014430014430014682,
+        "f1_macro": -0.00166345774002985,
+        "f1_weighted": -0.001254585302391309
+      },
+      "predictions_changed": 2
+    }
+  }
+}
