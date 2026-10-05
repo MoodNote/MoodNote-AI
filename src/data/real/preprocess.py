@@ -7,9 +7,8 @@ from pathlib import Path
 import pandas as pd
 from pyvi import ViTokenizer
 
-from ...utils.config import load_config
 from ...utils.config_schema import ModelConfig
-from ...utils.emotion_constants import DEFAULT_EMOTION_LABELS
+from ...utils.emotion_constants import LABEL2ID, LABEL_BY_LOWERCASE
 from ...utils.logger import get_logger, setup_logger
 
 logger = get_logger("preprocess")
@@ -60,8 +59,7 @@ def preprocess_frame(
     Returns:
         DataFrame with columns `text` (segmented) and `label` (int)
     """
-    label_ids = {name.lower(): idx for idx, name in DEFAULT_EMOTION_LABELS.items()}
-    labels = df[label_col].str.strip().str.lower().map(label_ids)
+    labels = df[label_col].str.strip().str.lower().map(LABEL_BY_LOWERCASE).map(LABEL2ID)
     unknown = df.loc[labels.isna(), label_col].unique()
     if len(unknown):
         raise ValueError(f"Unknown emotion labels: {list(unknown)}")
@@ -90,7 +88,7 @@ def preprocess_vsmec(
         output_dir: Directory to save the preprocessed CSV files
         config_path: Path to model config YAML (reads the `preprocessing` block)
     """
-    config = ModelConfig(**load_config(config_path)).preprocessing
+    config = ModelConfig.from_yaml(config_path).preprocessing
     preprocessor = VietnamesePreprocessor(segmenter=config.segmenter)
     logger.info(f"Segmenter: {config.segmenter}, lowercase: {config.lowercase}")
 

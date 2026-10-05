@@ -42,15 +42,14 @@ python -m src.data.synthetic.filter                        # -> data/synthetic/f
 python -m src.qa.cross_llm_audit --auditor qwen            # Qwen chấm mẫu của Llama (Colab)
 python -m src.qa.cross_llm_audit --auditor llama           # Llama chấm mẫu của Qwen (Colab)
 python -m src.qa.manual_audit                              # -> data/synthetic/audit/{rater_a,rater_b}.csv
-python -m src.qa.acceptance_gate                           # -> reports/qa_report_<template>.json + data/synthetic/accepted/
+python -m src.qa.acceptance_gate                           # -> reports/qa_report.json + data/synthetic/accepted/
 ```
 
 Audit thủ công: tác giả và cộng tác viên điền cột `label` của phiếu mình một cách độc lập (1 trong 7 nhãn
 tiếng Anh), lưu dạng "CSV UTF-8", không sửa/xoá/đổi thứ tự dòng. Phiếu đánh số `stt`, không hiện id (id chứa
 nhãn sinh); gate tự ghép lại theo mẫu seeded. Gate yêu cầu Cohen's Kappa và tỉ lệ cross-LLM đạt ngưỡng
-`configs/qa_config.yaml`; không đạt thì không ghi `accepted/` — thêm template prompt mới trong
-`src/data/synthetic/prompts.py`, đổi `prompt.instruction_template_id`, cất `data/synthetic/` của đợt cũ
-sang chỗ khác rồi sinh lại từ đầu.
+`configs/qa_config.yaml`; không đạt thì không ghi `accepted/` — sửa prompt trong
+`src/data/synthetic/prompts.py`, cất `data/synthetic/` của đợt cũ sang chỗ khác rồi sinh lại từ đầu.
 
 ## Chạy lint
 

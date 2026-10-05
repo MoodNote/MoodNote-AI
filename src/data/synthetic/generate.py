@@ -11,19 +11,16 @@ to top up a label that ends up short.
 """
 
 import argparse
-import json
 import random
 import re
 import zlib
-from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from itertools import product
 from pathlib import Path
-from typing import Any
 
-from ...utils.config import load_config
 from ...utils.config_schema import DatagenConfig
 from ...utils.emotion_constants import DEFAULT_EMOTION_LABELS
+from ...utils.json_io import read_jsonl, write_jsonl
 from ...utils.logger import get_logger, setup_logger
 from .llm_client import HFClient
 from .prompts import build_generation_messages
@@ -31,18 +28,6 @@ from .prompts import build_generation_messages
 logger = get_logger("generate")
 
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL)
-
-
-def read_jsonl(path: str | Path) -> list[dict[str, Any]]:
-    """Read a JSONL file into a list of dicts."""
-    with open(path, encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
-
-
-def write_jsonl(path: str | Path, rows: Iterable[Mapping[Any, Any]], append: bool = False) -> None:
-    """Write (or append) dicts as JSONL, keeping Vietnamese text readable."""
-    with open(path, "a" if append else "w", encoding="utf-8") as f:
-        f.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
 
 
 def clean_output(text: str) -> str:
@@ -69,12 +54,11 @@ def generate(
         data_dir: Synthetic data root; output goes to <data_dir>/raw/<model_key>.jsonl
         config_path: Path to datagen config YAML
     """
-    cfg = DatagenConfig(**load_config(config_path))
+    cfg = DatagenConfig.from_yaml(config_path)
     if model_key not in cfg.models:
         raise ValueError(f"Unknown model {model_key!r}, expected one of {sorted(cfg.models)}")
     model_cfg = cfg.models[model_key]
     gen = cfg.generation
-    template_id = cfg.prompt.instruction_template_id
     targets = {
         label: per_label or gen.target_per_label // len(cfg.generators_of(label))
         for label in DEFAULT_EMOTION_LABELS.values()
@@ -84,15 +68,9 @@ def generate(
     output_file = Path(data_dir) / "raw" / f"{model_key}.jsonl"
     output_file.parent.mkdir(parents=True, exist_ok=True)
     existing = read_jsonl(output_file) if output_file.exists() else []
-    stale = {row["template_id"] for row in existing} - {template_id}
-    if stale:
-        raise ValueError(
-            f"{output_file} holds rows from template(s) {sorted(stale)}, not {template_id!r}. "
-            "Move the previous round's data/synthetic/ away before generating a new round."
-        )
     # Resume by the row indices still missing, not by a row count: a batch lost from the
-    # Drive-mounted file (v3 lost Llama Anger 0096-0127) must be regenerated under its own ids,
-    # not re-issued under the last ids as duplicates.
+    # Drive-mounted file must be regenerated under its own ids, not re-issued under the last
+    # ids as duplicates.
     done = {(row["label"], int(row["id"].rsplit("-", 1)[1])) for row in existing}
     missing = {
         label: [i for i in range(target) if (label, i) not in done]
@@ -117,7 +95,7 @@ def generate(
             batch = todo[b : b + gen.batch_size]
             picked = [label_combos[i % len(label_combos)] for i in batch]
             outputs = client.generate(
-                [build_generation_messages(template_id, label, *combo) for combo in picked],
+                [build_generation_messages(label, *combo) for combo in picked],
                 max_new_tokens=gen.max_new_tokens,
                 temperature=gen.temperature,
                 top_p=gen.top_p,
@@ -133,7 +111,6 @@ def generate(
                     "label": label,
                     "model": model_key,
                     "model_id": model_cfg.hf_model_id,
-                    "template_id": template_id,
                     "van_phong": van_phong,
                     "do_dai": do_dai,
                     "ngu_canh": ngu_canh,

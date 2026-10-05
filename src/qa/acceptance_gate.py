@@ -11,9 +11,8 @@ An unparseable auditor answer counts as a disagreement / unnatural. The label mi
 a per-generator Kappa, and the Kappa between the generated label and each rater / the rater
 consensus are reported but do not gate.
 
-The report is always written, one file per prompt template (reports/qa_report_<template>.json,
-so failed rounds stay on record for the report). On failure the script exits 1 and
-writes no accepted data (revise the prompt, regenerate). On success it adjudicates the audited
+The report (reports/qa_report.json) is always written. On failure the script exits 1 and writes
+no accepted data (revise the prompt, regenerate). On success it adjudicates the audited
 rows (see `adjudicate`): rows the raters read differently are dropped, rows they agree on are
 kept, relabelled to their reading where it differs from the generated label. Cross-LLM flagged
 rows are dropped too if acceptance.drop_cross_llm_flagged. It then writes
@@ -22,7 +21,6 @@ rows are dropped too if acceptance.drop_cross_llm_flagged. It then writes
 """
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
@@ -30,10 +28,9 @@ import pandas as pd
 from sklearn.metrics import cohen_kappa_score
 
 from ..data.real.preprocess import VietnamesePreprocessor, preprocess_frame
-from ..data.synthetic.generate import read_jsonl
-from ..utils.config import load_config
 from ..utils.config_schema import ModelConfig, QAConfig
-from ..utils.emotion_constants import DEFAULT_EMOTION_LABELS
+from ..utils.emotion_constants import LABEL_BY_LOWERCASE
+from ..utils.json_io import read_jsonl, write_json
 from ..utils.logger import get_logger, setup_logger
 from .cross_llm_audit import select_cross_llm_rows
 from .manual_audit import draw_audit_sample
@@ -47,7 +44,6 @@ ACCEPTED_COLUMNS = [
     "label_source",
     "model",
     "model_id",
-    "template_id",
     "van_phong",
     "do_dai",
     "ngu_canh",
@@ -76,8 +72,7 @@ def read_rater_sheet(path: Path, sample: pd.DataFrame) -> pd.Series:
             f"{path} does not match the seeded audit sample of the current pool "
             "(rows edited, reordered or removed, or the sheet belongs to another round)"
         )
-    names = {name.lower(): name for name in DEFAULT_EMOTION_LABELS.values()}
-    labels = sheet["label"].str.strip().str.lower().map(names)
+    labels = sheet["label"].str.strip().str.lower().map(LABEL_BY_LOWERCASE)
     bad = sheet.loc[labels.isna(), "stt"].tolist()
     if bad:
         raise ValueError(f"{path}: {len(bad)} rows with a missing or unknown label, stt {bad[:10]}")
@@ -111,7 +106,7 @@ def adjudicate(
 
 def run_acceptance_gate(
     data_dir: str = "data/synthetic",
-    report_path: str | None = None,
+    report_path: str | Path = "reports/qa_report.json",
     qa_config_path: str = "configs/qa_config.yaml",
     model_config_path: str = "configs/model_config.yaml",
 ) -> bool:
@@ -120,19 +115,17 @@ def run_acceptance_gate(
 
     Args:
         data_dir: Synthetic data root (reads filtered/ and audit/, writes accepted/)
-        report_path: Where to write the QA report JSON (default: per template id in reports/)
+        report_path: Where to write the QA report JSON
         qa_config_path: Path to QA config YAML
         model_config_path: Path to model config YAML (`preprocessing` block, for processed.csv)
 
     Returns:
         True if the round passed the gate
     """
-    qa = QAConfig(**load_config(qa_config_path))
+    qa = QAConfig.from_yaml(qa_config_path)
     data = Path(data_dir)
     pool = pd.DataFrame(read_jsonl(data / "filtered" / "pool.jsonl"))
     generated = pool.set_index("id")["label"]
-
-    template_ids = sorted(pool["template_id"].unique())
 
     # Layer 1: manual audit.
     sample = draw_audit_sample(pool, qa.manual_audit)
@@ -186,7 +179,6 @@ def run_acceptance_gate(
 
     report = {
         "passed": passed,
-        "template_ids": template_ids,
         "manual_audit": {
             "n": len(rater_a),
             "cohens_kappa": kappa,
@@ -233,9 +225,9 @@ def run_acceptance_gate(
             "accepted_per_label": accepted["label"].value_counts().to_dict() if passed else None,
         },
     }
-    report_file = Path(report_path or f"reports/qa_report_{'+'.join(template_ids)}.json")
+    report_file = Path(report_path)
     report_file.parent.mkdir(parents=True, exist_ok=True)
-    report_file.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_json(report_file, report)
     logger.info(f"QA report -> {report_file}")
     logger.info(
         f"kappa={kappa:.3f}, cross_llm_kappa={cross_kappa:.3f}, "
@@ -246,7 +238,7 @@ def run_acceptance_gate(
         logger.error("Round FAILED the acceptance gate: revise the prompt and regenerate")
         return False
 
-    preprocessing = ModelConfig(**load_config(model_config_path)).preprocessing
+    preprocessing = ModelConfig.from_yaml(model_config_path).preprocessing
     preprocessor = VietnamesePreprocessor(segmenter=preprocessing.segmenter)
     processed = preprocess_frame(accepted, "text", "label", preprocessor, preprocessing.lowercase)
 
@@ -273,7 +265,7 @@ def _self_check() -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", default="data/synthetic")
-    parser.add_argument("--report", help="Default: reports/qa_report_<template_id>.json")
+    parser.add_argument("--report", default="reports/qa_report.json")
     parser.add_argument("--qa-config", default="configs/qa_config.yaml")
     parser.add_argument("--model-config", default="configs/model_config.yaml")
     parser.add_argument("--self-check", action="store_true", help="Check adjudicate() and exit")

@@ -39,8 +39,7 @@ wandb/
 # Jupyter Notebook
 .ipynb_checkpoints/
 *.ipynb
-!train_colab.ipynb
-!notebooks/datagen_colab.ipynb
+!notebooks/*.ipynb
 
 # IDE
 .vscode/

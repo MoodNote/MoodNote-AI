@@ -15,9 +15,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from ..data.synthetic.generate import read_jsonl
-from ..utils.config import load_config
 from ..utils.config_schema import ManualAuditParams, QAConfig
+from ..utils.json_io import read_jsonl
 from ..utils.logger import get_logger, setup_logger
 
 logger = get_logger("manual_audit")
@@ -49,7 +48,7 @@ def export_audit_sheets(
         data_dir: Synthetic data root (reads filtered/pool.jsonl, writes audit/)
         config_path: Path to QA config YAML
     """
-    cfg = QAConfig(**load_config(config_path)).manual_audit
+    cfg = QAConfig.from_yaml(config_path).manual_audit
     audit_dir = Path(data_dir) / "audit"
     sheets = [audit_dir / f"{rater}.csv" for rater in cfg.raters]
     existing = [str(p) for p in sheets if p.exists()]

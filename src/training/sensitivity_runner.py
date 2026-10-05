@@ -10,8 +10,7 @@ selects on VSMEC val alone. This runner re-trains `combined` (same train data, s
 also scores synthetic val and the pooled val, so the report shows which epoch the pooled
 criterion would have picked among the epochs trained.
 
-Decided after the ablation results were seen: report-only (RULE). The ablation verdict stays the
-main result.
+Post-hoc and report-only (RULE): the ablation verdict stays the main result.
 
 Each run is tested twice (LOAD_NOTE): `test` / `synthetic_test` score the best checkpoint loaded
 correctly (trainer.reload_best), like the ablation runs, and are what the comparison uses;
@@ -26,28 +25,13 @@ runs with the real_only and combined run JSONs in --baseline-dir, which must sha
 
 import argparse
 import json
-import os
-import shutil
 import sys
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
-import transformers
-from sklearn.metrics import confusion_matrix
-from sklearn.utils.class_weight import compute_class_weight
-from transformers import (
-    AutoModelForSequenceClassification,
-    AutoTokenizer,
-    EarlyStoppingCallback,
-    PreTrainedModel,
-    PreTrainedTokenizerBase,
-    PrinterCallback,
-    Trainer,
-    TrainingArguments,
-    set_seed,
-)
+from transformers import AutoTokenizer
 
 from ..data.ablation import SYNTHETIC_TEST_FILE
 from ..utils.config_schema import (
@@ -56,11 +40,29 @@ from ..utils.config_schema import (
     TrainingConfig,
     load_validated_configs,
 )
-from ..utils.emotion_constants import DEFAULT_EMOTION_LABELS
+from ..utils.json_io import read_json, write_json
 from ..utils.logger import get_logger, setup_logger
-from ..utils.metrics import LABEL_IDS, compute_metrics, compute_metrics_for_trainer
-from .ablation_runner import CANDIDATE, CHECKPOINT_DIR, MODEL_DIR, _mean_std, verdict
-from .trainer import EmotionDataset, EpochLogger, focal_loss, quiet_logs, reload_best
+from .ablation_runner import (
+    CANDIDATE,
+    CHECKPOINT_DIR,
+    MODEL_DIR,
+    VERDICT_TEXT,
+    format_stat,
+    mean_std,
+    run_config,
+    verdict,
+)
+from .trainer import (
+    EmotionDataset,
+    balanced_class_weights,
+    build_trainer,
+    close_run,
+    init_model,
+    quiet_logs,
+    reload_best,
+    run_environment,
+    score,
+)
 
 logger = get_logger("sensitivity_runner")
 
@@ -90,90 +92,6 @@ LOAD_NOTE = (
 )
 
 
-def train_vsmec_selected(
-    model: PreTrainedModel,
-    tokenizer: PreTrainedTokenizerBase,
-    train_dataset: EmotionDataset,
-    eval_datasets: dict[str, EmotionDataset],
-    config: TrainingConfig,
-    focal_gamma: float,
-    class_weights: torch.Tensor | None,
-    seed: int,
-    output_dir: str | Path,
-    run_name: str,
-) -> Trainer:
-    """
-    `trainer.train_model` with several validation sets, the checkpoint chosen on "vsmec".
-
-    Same TrainingArguments as `train_model` (it takes one validation set and selects on its
-    f1_macro, so it cannot be reused); only eval_dataset and metric_for_best_model differ.
-    The Trainer logs every set of the dict under its own prefix, eval_<name>_<metric>.
-
-    Args:
-        model: Freshly initialised classifier (seed it before creating it)
-        tokenizer: Its tokenizer, also used to pad each batch
-        train_dataset: Training data
-        eval_datasets: Validation sets by name; must contain "vsmec"
-        config: Training config
-        focal_gamma: Focal loss gamma (model config)
-        class_weights: Per-class loss weights, or None
-        seed: Run seed (data order, dropout)
-        output_dir: Checkpoint directory
-        run_name: Name of the run in the experiment tracker
-
-    Returns:
-        The trainer, holding the best model as load_best_model_at_end restores it (LOAD_NOTE)
-    """
-    params = config.training
-    if config.wandb.enabled:
-        os.environ.setdefault("WANDB_PROJECT", config.wandb.project)
-    args = TrainingArguments(
-        output_dir=str(output_dir),
-        run_name=run_name,
-        seed=seed,
-        num_train_epochs=params.num_epochs,
-        per_device_train_batch_size=params.batch_size,
-        per_device_eval_batch_size=params.batch_size,
-        gradient_accumulation_steps=params.gradient_accumulation_steps,
-        learning_rate=params.learning_rate,
-        weight_decay=params.weight_decay,
-        warmup_steps=params.warmup_ratio,  # transformers 5: a value < 1 is a fraction of all steps
-        lr_scheduler_type=config.scheduler.type,
-        optim=config.optimizer.type,
-        adam_beta1=config.optimizer.betas[0],
-        adam_beta2=config.optimizer.betas[1],
-        adam_epsilon=config.optimizer.eps,
-        fp16=params.fp16 and torch.cuda.is_available(),
-        eval_strategy="epoch",
-        save_strategy="epoch",
-        save_only_model=True,
-        save_total_limit=config.logging.save_total_limit,
-        load_best_model_at_end=True,
-        metric_for_best_model="eval_vsmec_f1_macro",
-        logging_steps=config.logging.log_steps,
-        report_to=["wandb"] if config.wandb.enabled else "none",
-        disable_tqdm=True,
-    )
-    trainer = Trainer(
-        model=model,
-        args=args,
-        train_dataset=train_dataset,
-        eval_dataset=eval_datasets,
-        processing_class=tokenizer,
-        compute_loss_func=lambda outputs, labels, num_items_in_batch=None: focal_loss(
-            outputs.logits, labels, focal_gamma, class_weights, num_items_in_batch
-        ),
-        compute_metrics=compute_metrics_for_trainer,
-        callbacks=[
-            EarlyStoppingCallback(early_stopping_patience=params.early_stopping_patience),
-            EpochLogger(),
-        ],
-    )
-    trainer.remove_callback(PrinterCallback)  # EpochLogger prints instead, as in train_model
-    trainer.train()
-    return trainer
-
-
 def merge_history(log_history: list[dict]) -> list[dict]:
     """
     One row per epoch, {epoch, <set>_<metric>}, from the Trainer log.
@@ -196,24 +114,6 @@ def pick_epoch(history: list[dict], key: str) -> float:
     return max(history, key=lambda row: row[key])["epoch"]
 
 
-def score(trainer: Trainer, datasets: dict[str, EmotionDataset], suffix: str = "") -> dict:
-    """
-    Metrics + confusion matrix of the trainer's current model on each dataset, keyed
-    <name><suffix>; the VSMEC test entries also keep the predictions.
-    """
-    record = {}
-    for name, ds in datasets.items():
-        key = f"{name}{suffix}"
-        # Own prefix per split, so trackers never show the synthetic score as test/*.
-        preds = trainer.predict(ds, metric_key_prefix=key).predictions.argmax(-1)
-        metrics = compute_metrics(preds, np.array(ds.labels))
-        metrics["confusion_matrix"] = confusion_matrix(ds.labels, preds, labels=LABEL_IDS).tolist()
-        if name == "test":
-            metrics["predictions"] = preds.tolist()
-        record[key] = metrics
-    return record
-
-
 def run_one(seed: int, model_cfg: ModelConfig, config: TrainingConfig) -> dict:
     """
     Train `combined` with one seed, selecting on VSMEC val, and evaluate it.
@@ -227,31 +127,22 @@ def run_one(seed: int, model_cfg: ModelConfig, config: TrainingConfig) -> dict:
         The run record written to <results_dir>/combined_vsmec_val_seed<seed>.json
     """
     data_dir = Path(config.ablation.ablation_dir)
-    name, max_len = model_cfg.model.name, model_cfg.model.max_seq_length
+    max_len = model_cfg.model.max_seq_length
 
-    tokenizer = AutoTokenizer.from_pretrained(name)
+    tokenizer = AutoTokenizer.from_pretrained(model_cfg.model.name)
     train_ds = EmotionDataset(data_dir / CANDIDATE / "train.csv", tokenizer, max_len)
     val_ds = {
         key: EmotionDataset(data_dir / path, tokenizer, max_len)
         for key, path in VALIDATION_FILES.items()
     }
-    class_weights = None
-    if config.training.use_class_weights:
-        weights = compute_class_weight("balanced", classes=np.array(LABEL_IDS), y=train_ds.labels)
-        class_weights = torch.tensor(weights, dtype=torch.float)
-
-    # Seed before the model exists, so the randomly initialised head is seeded too.
-    set_seed(seed)
-    model = AutoModelForSequenceClassification.from_pretrained(
-        name,
-        num_labels=model_cfg.model.num_labels,
-        id2label=DEFAULT_EMOTION_LABELS,
-        label2id={label: idx for idx, label in DEFAULT_EMOTION_LABELS.items()},
+    class_weights = (
+        balanced_class_weights(train_ds.labels) if config.training.use_class_weights else None
     )
+    model = init_model(model_cfg.model, seed)
     run_name = f"{SCENARIO}_seed{seed}"
     output_dir = CHECKPOINT_DIR / run_name
     started = time.time()
-    trainer = train_vsmec_selected(
+    trainer = build_trainer(
         model,
         tokenizer,
         train_ds,
@@ -262,7 +153,9 @@ def run_one(seed: int, model_cfg: ModelConfig, config: TrainingConfig) -> dict:
         seed,
         output_dir,
         f"{config.wandb.name}-{run_name}",
+        metric_for_best_model="eval_vsmec_f1_macro",
     )
+    trainer.train()
 
     history = merge_history(trainer.state.log_history)
     record = {
@@ -283,27 +176,15 @@ def run_one(seed: int, model_cfg: ModelConfig, config: TrainingConfig) -> dict:
         "synthetic_test": EmotionDataset(data_dir / SYNTHETIC_TEST_FILE, tokenizer, max_len),
     }
     # First as load_best_model_at_end restored it (LOAD_NOTE), only to measure the load bug; then
-    # loaded correctly, as train_model does for the ablation runs.
+    # loaded correctly, as the ablation runs are.
     record |= score(trainer, test_sets, AS_LOADED)
     reload_best(trainer)
     record |= score(trainer, test_sets)
     record["load_note"] = LOAD_NOTE
-    record["config"] = {"model": model_cfg.model_dump(), "training": config.model_dump()}
-    record["environment"] = {
-        "torch": torch.__version__,
-        "transformers": transformers.__version__,
-        "device": torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu",
-    }
+    record["config"] = run_config(model_cfg, config)
+    record["environment"] = run_environment()
 
-    if config.wandb.enabled:
-        import wandb
-
-        # The HF callback reuses an open W&B run, so close it or every run logs into the first.
-        wandb.finish()
-    if seed == config.training.seed:
-        trainer.save_model(str(MODEL_DIR / SCENARIO))  # also saves the tokenizer
-        logger.info(f"Model saved -> {MODEL_DIR / SCENARIO}")
-    shutil.rmtree(output_dir, ignore_errors=True)
+    close_run(trainer, config, seed, MODEL_DIR / SCENARIO, output_dir)
     del trainer, model
     torch.cuda.empty_cache()
     return record
@@ -330,7 +211,7 @@ def summarize(results_dir: Path, baseline_dir: Path, ablation: AblationParams) -
         for seed in seeds:
             path = directory / f"{scenario}_seed{seed}.json"
             if path.exists():
-                runs[(scenario, seed)] = json.loads(path.read_text(encoding="utf-8"))
+                runs[(scenario, seed)] = read_json(path)
     if len({json.dumps(run["config"], sort_keys=True) for run in runs.values()}) > 1:
         raise ValueError(
             f"Runs in {baseline_dir} and {results_dir} used different configs: the comparison "
@@ -349,7 +230,7 @@ def summarize(results_dir: Path, baseline_dir: Path, ablation: AblationParams) -
         scenarios[scenario] = {"seeds_done": done}
         for split in splits:
             scenarios[scenario][split] = (
-                {m: _mean_std([runs[(scenario, s)][split][m] for s in done]) for m in metrics}
+                {m: mean_std([runs[(scenario, s)][split][m] for s in done]) for m in metrics}
                 if done
                 else None
             )
@@ -397,9 +278,7 @@ def summarize(results_dir: Path, baseline_dir: Path, ablation: AblationParams) -
         "best_checkpoint_load": load,
     }
     results_dir.mkdir(parents=True, exist_ok=True)
-    (results_dir / "sensitivity.json").write_text(
-        json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    write_json(results_dir / "sensitivity.json", record)
     (results_dir / "sensitivity.md").write_text(_markdown(record, ablation), encoding="utf-8")
     logger.info(f"Sensitivity -> {results_dir / 'sensitivity.json'}")
     return record
@@ -407,19 +286,13 @@ def summarize(results_dir: Path, baseline_dir: Path, ablation: AblationParams) -
 
 def _markdown(record: dict, ablation: AblationParams) -> str:
     """Human-readable tables of the sensitivity record."""
-
-    def cell(stat: dict) -> str:
-        std = f" ± {stat['std']:.4f}" if stat["std"] is not None else ""
-        return f"{stat['mean']:.4f}{std}"
-
-    verdict_text = {True: "PASS", False: "FAIL", None: "INCOMPLETE (runs missing)"}
     baseline, metrics = ablation.baseline, ablation.metrics
     lines = [f"# Sensitivity: {SCENARIO} (post-hoc, report-only)", "", RULE, ""]
     lines += [
         f"- Ablation verdict ({CANDIDATE}, main result): "
-        f"{verdict_text[record['ablation_verdict']]}",
+        f"{VERDICT_TEXT[record['ablation_verdict']]}",
         f"- {SCENARIO} under the same rule (context only): "
-        f"{verdict_text[record['same_rule_post_hoc']]}",
+        f"{VERDICT_TEXT[record['same_rule_post_hoc']]}",
         "",
     ]
     for split, title in (
@@ -434,7 +307,7 @@ def _markdown(record: dict, ablation: AblationParams) -> str:
                 (f"{split}{AS_LOADED}", f"{scenario} (as loaded)"),
             ):
                 if summary.get(key) is not None:
-                    row = " | ".join(cell(summary[key][m]) for m in metrics)
+                    row = " | ".join(format_stat(summary[key][m]) for m in metrics)
                     lines += [f"| {label} | {len(summary['seeds_done'])} | {row} |"]
         lines += [""]
 
@@ -504,9 +377,7 @@ def run_sensitivity(
     baseline_path = Path(baseline_dir or ablation.results_dir)
     results_path = Path(results_dir)
 
-    current = json.dumps(
-        {"model": model_cfg.model_dump(), "training": config.model_dump()}, sort_keys=True
-    )
+    current = json.dumps(run_config(model_cfg, config), sort_keys=True)
     for scenario in (ablation.baseline, CANDIDATE):
         for run_seed in ablation.seeds:
             path = baseline_path / f"{scenario}_seed{run_seed}.json"
@@ -514,8 +385,7 @@ def run_sensitivity(
                 raise FileNotFoundError(
                     f"{path} not found: point --baseline-dir at the ablation run JSONs"
                 )
-            run_config = json.loads(path.read_text(encoding="utf-8"))["config"]
-            if json.dumps(run_config, sort_keys=True) != current:
+            if json.dumps(read_json(path)["config"], sort_keys=True) != current:
                 raise ValueError(
                     f"{path} used a different config than {config_dir}: the sensitivity runs "
                     "must reuse the ablation's exact hyperparameters"
@@ -531,7 +401,7 @@ def run_sensitivity(
             continue
         logger.info(f"=== {SCENARIO}, seed {run_seed} ===")
         record = run_one(run_seed, model_cfg, config)
-        path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_json(path, record)
         logger.info(
             f"{SCENARIO} seed {run_seed}: test f1_macro={record['test']['f1_macro']:.4f} "
             f"(as loaded {record[f'test{AS_LOADED}']['f1_macro']:.4f}) -> {path}"

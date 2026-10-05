@@ -16,11 +16,10 @@ from pathlib import Path
 
 import pandas as pd
 
-from ..data.synthetic.generate import read_jsonl, write_jsonl
 from ..data.synthetic.llm_client import HFClient
 from ..data.synthetic.prompts import build_audit_messages, parse_audit_response
-from ..utils.config import load_config
 from ..utils.config_schema import CrossLLMAuditParams, DatagenConfig, QAConfig
+from ..utils.json_io import read_jsonl, write_jsonl
 from ..utils.logger import get_logger, setup_logger
 
 logger = get_logger("cross_llm_audit")
@@ -58,8 +57,8 @@ def run_cross_llm_audit(
         datagen_config_path: Path to datagen config YAML (model ids, batch size)
         qa_config_path: Path to QA config YAML
     """
-    datagen = DatagenConfig(**load_config(datagen_config_path))
-    qa = QAConfig(**load_config(qa_config_path)).cross_llm_audit
+    datagen = DatagenConfig.from_yaml(datagen_config_path)
+    qa = QAConfig.from_yaml(qa_config_path).cross_llm_audit
     if auditor not in datagen.models:
         raise ValueError(f"Unknown auditor {auditor!r}, expected one of {sorted(datagen.models)}")
 
@@ -83,10 +82,7 @@ def run_cross_llm_audit(
     for start in range(0, len(todo), batch_size):
         batch = todo.iloc[start : start + batch_size]
         outputs = client.generate(
-            [
-                build_audit_messages(text, template_id)
-                for text, template_id in zip(batch["text"], batch["template_id"], strict=True)
-            ],
+            [build_audit_messages(text) for text in batch["text"]],
             max_new_tokens=AUDIT_MAX_NEW_TOKENS,
         )
         rows = []

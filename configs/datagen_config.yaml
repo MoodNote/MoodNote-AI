@@ -1,26 +1,20 @@
 seed: 42
 
 # Cả 2 model chạy trên Colab T4 qua HF transformers, cả thử prompt (quy mô nhỏ) lẫn sinh
-# hàng loạt. OpenRouter đã gỡ bản free Llama 8B (2026-09-21) nên bỏ khỏi thiết kế.
-# target_per_label của mỗi nhãn chia đều cho các model sinh nhãn đó (exclude_labels loại bớt);
-# cross-LLM audit hoán đổi 2 model.
+# hàng loạt. target_per_label của mỗi nhãn chia đều cho các model sinh nhãn đó (exclude_labels
+# loại bớt); cross-LLM audit hoán đổi 2 model.
 models:
-    # Llama 3.1 thay Llama 3 gốc (2026-09-21): trích dẫn [9] của thuyết minh ("The Llama 3 Herd
-    # of Models", arXiv 2407.21783) là bài công bố Llama 3.1; bản 3 gốc bỏ qua trục độ dài/văn
-    # phong ở prompt trial v1-v2.
+    # Trích dẫn [9] của thuyết minh ("The Llama 3 Herd of Models", arXiv 2407.21783) là bài công
+    # bố Llama 3.1.
     llama:
-        display_name: 'Llama-3.1-8B-Instruct'
         hf_model_id: 'meta-llama/Llama-3.1-8B-Instruct' # gated: accept license Llama 3.1 trên HF + HF_TOKEN
-        # Trial v3 (5 mẫu/nhãn): Disgust của Llama ra hài hước/chê bai, đúng ~1/7 qua 2 vòng
-        # -> Qwen (5/5 đúng) sinh toàn bộ 400 mẫu Disgust.
+        # Disgust của Llama lệch sang hài hước/chê bai -> Qwen sinh toàn bộ 400 mẫu Disgust.
         exclude_labels: ['Disgust']
     qwen:
-        display_name: 'Qwen3-8B'
         hf_model_id: 'Qwen/Qwen3-8B'
         exclude_labels: []
 
 generation:
-    target_total_samples: 2800
     target_per_label: 400 # 7 nhãn x 400 = 2800
     split_ratios:
         train: 0.70
@@ -28,9 +22,9 @@ generation:
         test: 0.15
     load_in_4bit: true # 8B fp16 không vừa T4 16GB
     batch_size: 16
-    # Sau prompt trial diary_v1 (2026-09-21): 0.9 / 0.95 / 1.15 làm Llama lẫn tiếng Anh/Trung.
-    # HF repetition_penalty phạt cả token trong prompt, mà tiếng Việt lặp âm tiết dày ("tôi",
-    # "không") nên bị đẩy sang token hiếm. Trial v2 với 1.0 thì Llama lặp vòng -> 1.05 (nhẹ).
+    # Sampling gắt hơn (0.9 / 0.95 / 1.15) làm Llama lẫn tiếng Anh/Trung. HF repetition_penalty
+    # phạt cả token trong prompt, mà tiếng Việt lặp âm tiết dày ("tôi", "không") nên bị đẩy sang
+    # token hiếm; 1.0 thì Llama lặp vòng -> 1.05 (nhẹ).
     max_new_tokens: 400 # bản "dài" tới ~180 từ, 300 token sát ngưỡng cắt
     temperature: 0.8
     top_p: 0.9
@@ -48,8 +42,8 @@ diversity_axes:
         - 'thân mật, xưng hô suồng sã như nói chuyện với bạn thân'
         - 'hài hước, tự trào'
         - 'nghiêm túc, trầm tư'
-    # Độ dài ghi thêm số lượng từ diary_v2 (Llama bỏ qua số câu ở trial v1). Trial v3: "từ" bị
-    # hiểu 2 kiểu (Llama đếm từ ghép, Qwen đếm âm tiết) -> dùng "chữ" (= âm tiết, cách nói quen).
+    # Độ dài ghi cả số câu lẫn số "chữ" (= âm tiết, cách nói quen): "từ" bị hiểu 2 kiểu (từ ghép
+    # hoặc âm tiết).
     do_dai:
         - 'ngắn (2-3 câu, khoảng 30-60 chữ)'
         - 'vừa (4-6 câu, khoảng 60-110 chữ)'
@@ -61,8 +55,8 @@ diversity_axes:
         - 'công việc, thực tập'
         - 'sức khỏe'
         - 'mạng xã hội'
-        # Từ diary_v3: 2 ngữ cảnh sẵn cảm xúc ("thất tình", "thành công nhỏ") kéo lệch nhãn khi
-        # ghép với cảm xúc ngược chiều -> đổi sang trung tính.
+        # Ngữ cảnh giữ trung tính: ngữ cảnh sẵn cảm xúc (vd. "thất tình") kéo lệch nhãn khi ghép
+        # với cảm xúc ngược chiều.
         - 'chuyện tình cảm'
         - 'chuyện nhỏ trong ngày'
         - 'thời tiết, mùa trong năm'
@@ -77,10 +71,3 @@ leakage_guard:
     # Ngoài so toàn chuỗi, câu VSMEC dài >= N từ còn được dò "nằm trong" nhật ký (partial_ratio)
     # để bắt câu thật bị chèn nguyên văn; câu ngắn hơn quá chung chung nên chỉ so toàn chuỗi.
     partial_match_min_words: 8
-
-prompt:
-    # diary_v3 trượt cross-LLM audit (lệch nhãn 21,9% > 15%, 2026-09-22) -> v4 chỉ sửa mô tả
-    # Anger/Fear/Surprise/Other, giữ nguyên câu chữ prompt, trục đa dạng và prompt auditor.
-    # Trial v4: 3 nhãn kia cải thiện, Other vẫn lệch ~6/10 (kết đoạn bằng cảm nhận) -> v5 chỉ
-    # sửa mô tả Other.
-    instruction_template_id: 'diary_v5'

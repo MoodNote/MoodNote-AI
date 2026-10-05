@@ -23,9 +23,8 @@ from pathlib import Path
 import pandas as pd
 from sklearn.model_selection import train_test_split
 
-from ..utils.config import load_config
 from ..utils.config_schema import DatagenConfig, SplitRatios, TrainingConfig
-from ..utils.emotion_constants import DEFAULT_EMOTION_LABELS
+from ..utils.emotion_constants import LABEL2ID
 from ..utils.logger import get_logger, setup_logger
 
 logger = get_logger("ablation")
@@ -46,7 +45,7 @@ def split_synthetic(synthetic: pd.DataFrame, ratios: SplitRatios, seed: int) -> 
         Split name per row, aligned with `synthetic.index`
     """
     strata = synthetic["label"].astype(str) + "|" + synthetic["model"]
-    train, rest = train_test_split(
+    _train, rest = train_test_split(
         synthetic.index, train_size=ratios.train, stratify=strata, random_state=seed
     )
     validation, test = train_test_split(
@@ -72,18 +71,17 @@ def build_ablation_datasets(
         training_config_path: Path to training config YAML (`ablation` block, `training.seed`)
         datagen_config_path: Path to datagen config YAML (`generation.split_ratios`)
     """
-    training = TrainingConfig(**load_config(training_config_path))
+    training = TrainingConfig.from_yaml(training_config_path)
     ablation = training.ablation
-    ratios = DatagenConfig(**load_config(datagen_config_path)).generation.split_ratios
+    ratios = DatagenConfig.from_yaml(datagen_config_path).generation.split_ratios
 
     # processed.csv (segmented text, int label) is row-aligned with accepted.csv (provenance).
     synthetic_dir = Path(ablation.synthetic_dir)
     accepted = pd.read_csv(synthetic_dir / "accepted.csv", usecols=["id", "model", "label"])
     processed = pd.read_csv(synthetic_dir / "processed.csv")
-    label_ids = {name: idx for idx, name in DEFAULT_EMOTION_LABELS.items()}
     if (
         len(accepted) != len(processed)
-        or not accepted["label"].map(label_ids).eq(processed["label"]).all()
+        or not accepted["label"].map(LABEL2ID).eq(processed["label"]).all()
     ):
         raise ValueError(f"accepted.csv and processed.csv in {synthetic_dir} are not row-aligned")
     synthetic = pd.concat([accepted[["id", "model"]], processed], axis=1)

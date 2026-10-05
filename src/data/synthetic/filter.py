@@ -20,16 +20,15 @@ import numpy as np
 import pandas as pd
 from rapidfuzz import fuzz, process, utils
 
-from ...utils.config import load_config
 from ...utils.config_schema import DatagenConfig
+from ...utils.json_io import read_jsonl, write_jsonl
 from ...utils.logger import get_logger, setup_logger
-from .generate import read_jsonl, write_jsonl
 
 logger = get_logger("filter")
 
-# Phrases only an assistant declining the request would write (Llama-3.1 refused ~0.8% of the
-# first bulk rows). Deliberately narrow: "không thể hoàn thành", "không phù hợp" or "bất hợp
-# pháp" on their own also appear in genuine diary entries.
+# Phrases only an assistant declining the request would write. Deliberately narrow: "không thể
+# hoàn thành", "không phù hợp" or "bất hợp pháp" on their own also appear in genuine diary
+# entries.
 REFUSAL_PATTERN = (
     r"yêu cầu của bạn|tôi có thể giúp bạn|tôi không thể cung cấp|nội dung không phù hợp"
     r"|không thể tạo (?:được )?(?:một )?đoạn nhật ký|hướng dẫn về (?:các )?hoạt động bất hợp pháp"
@@ -117,7 +116,7 @@ def filter_pool(
         real_dir: Directory with the raw VSMEC CSV files (column `Sentence`)
         config_path: Path to datagen config YAML
     """
-    cfg = DatagenConfig(**load_config(config_path))
+    cfg = DatagenConfig.from_yaml(config_path)
     raw_files = sorted((Path(data_dir) / "raw").glob("*.jsonl"))
     if not raw_files:
         raise FileNotFoundError(f"No raw JSONL files in {Path(data_dir) / 'raw'}")

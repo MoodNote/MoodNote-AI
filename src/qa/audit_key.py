@@ -16,9 +16,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from ..data.synthetic.generate import read_jsonl
-from ..utils.config import load_config
 from ..utils.config_schema import QAConfig
+from ..utils.json_io import read_jsonl
 from ..utils.logger import get_logger, setup_logger
 from .manual_audit import draw_audit_sample
 from .sheet_convert import write_xlsx
@@ -39,7 +38,7 @@ def export_audit_key(
     Returns:
         Path of the written file
     """
-    cfg = QAConfig(**load_config(config_path)).manual_audit
+    cfg = QAConfig.from_yaml(config_path).manual_audit
     data = Path(data_dir)
     pool = pd.DataFrame(read_jsonl(data / "filtered" / "pool.jsonl"))
     sample = draw_audit_sample(pool, cfg)

@@ -12,25 +12,20 @@ exists is skipped, so re-running after a Colab disconnect resumes. The model of 
 scenario's `training.seed` run is saved to models/ablation/<scenario>/ (Hugging Face format).
 
 Afterwards every run JSON present is aggregated into <results_dir>/comparison.{json,md}: mean
-± std per scenario, the proposal thresholds checked on the mean, and the verdict (`verdict`,
-rule fixed before any result was seen).
+± std per scenario, the proposal thresholds checked on the mean, and the verdict (`verdict`).
 """
 
 import argparse
 import json
-import shutil
 import statistics
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
-import numpy as np
 import torch
 import torch.nn.functional as F
-import transformers
-from sklearn.metrics import confusion_matrix
-from sklearn.utils.class_weight import compute_class_weight
-from transformers import AutoModelForSequenceClassification, AutoTokenizer, set_seed
+from transformers import AutoTokenizer
 
 from ..data.ablation import SYNTHETIC_TEST_FILE
 from ..utils.config_schema import (
@@ -39,16 +34,27 @@ from ..utils.config_schema import (
     TrainingConfig,
     load_validated_configs,
 )
-from ..utils.emotion_constants import DEFAULT_EMOTION_LABELS
+from ..utils.json_io import read_json, write_json
 from ..utils.logger import get_logger, setup_logger
-from ..utils.metrics import LABEL_IDS, compute_metrics
-from .trainer import EmotionDataset, focal_loss, quiet_logs, train_model
+from .trainer import (
+    EmotionDataset,
+    balanced_class_weights,
+    build_trainer,
+    close_run,
+    focal_loss,
+    init_model,
+    quiet_logs,
+    reload_best,
+    run_environment,
+    score,
+)
 
 logger = get_logger("ablation_runner")
 
 CANDIDATE = "combined"  # the scenario the proposal compares against the baseline
 MODEL_DIR = Path("models/ablation")
 CHECKPOINT_DIR = Path("models/checkpoints")
+VERDICT_TEXT = {True: "PASS", False: "FAIL", None: "INCOMPLETE (runs missing)"}
 
 
 def scenario_seeds(ablation: AblationParams, default_seed: int) -> dict[str, list[int]]:
@@ -57,6 +63,11 @@ def scenario_seeds(ablation: AblationParams, default_seed: int) -> dict[str, lis
         s: ablation.seeds if s in ablation.multi_seed_scenarios else [default_seed]
         for s in ablation.scenarios
     }
+
+
+def run_config(model_cfg: ModelConfig, config: TrainingConfig) -> dict[str, Any]:
+    """The configs a run record stores; runs are only compared when these match exactly."""
+    return {"model": model_cfg.model_dump(), "training": config.model_dump()}
 
 
 def run_one(scenario: str, seed: int, model_cfg: ModelConfig, config: TrainingConfig) -> dict:
@@ -74,28 +85,19 @@ def run_one(scenario: str, seed: int, model_cfg: ModelConfig, config: TrainingCo
     """
     ablation = config.ablation
     data_dir = Path(ablation.ablation_dir)
-    name, max_len = model_cfg.model.name, model_cfg.model.max_seq_length
+    max_len = model_cfg.model.max_seq_length
 
-    tokenizer = AutoTokenizer.from_pretrained(name)
+    tokenizer = AutoTokenizer.from_pretrained(model_cfg.model.name)
     train_ds = EmotionDataset(data_dir / scenario / "train.csv", tokenizer, max_len)
     val_ds = EmotionDataset(data_dir / scenario / "validation.csv", tokenizer, max_len)
-    class_weights = None
-    if config.training.use_class_weights:
-        weights = compute_class_weight("balanced", classes=np.array(LABEL_IDS), y=train_ds.labels)
-        class_weights = torch.tensor(weights, dtype=torch.float)
-
-    # Seed before the model exists, so the randomly initialised head is seeded too.
-    set_seed(seed)
-    model = AutoModelForSequenceClassification.from_pretrained(
-        name,
-        num_labels=model_cfg.model.num_labels,
-        id2label=DEFAULT_EMOTION_LABELS,
-        label2id={label: idx for idx, label in DEFAULT_EMOTION_LABELS.items()},
+    class_weights = (
+        balanced_class_weights(train_ds.labels) if config.training.use_class_weights else None
     )
+    model = init_model(model_cfg.model, seed)
     run_name = f"{scenario}_seed{seed}"
     output_dir = CHECKPOINT_DIR / run_name
     started = time.time()
-    trainer = train_model(
+    trainer = build_trainer(
         model,
         tokenizer,
         train_ds,
@@ -107,6 +109,8 @@ def run_one(scenario: str, seed: int, model_cfg: ModelConfig, config: TrainingCo
         output_dir,
         f"{config.wandb.name}-{run_name}",
     )
+    trainer.train()
+    reload_best(trainer)
 
     history = [
         {k: h[k] for k in ("epoch", "eval_loss", "eval_accuracy", "eval_f1_macro")}
@@ -127,34 +131,17 @@ def run_one(scenario: str, seed: int, model_cfg: ModelConfig, config: TrainingCo
         "validation_history": history,
         "train_seconds": round(time.time() - started),
     }
-    for key, path in (
-        ("test", Path(ablation.test_path)),
-        ("synthetic_test", data_dir / SYNTHETIC_TEST_FILE),
-    ):
-        ds = EmotionDataset(path, tokenizer, max_len)
-        # Own prefix per split, so trackers never show the synthetic score as test/*.
-        preds = trainer.predict(ds, metric_key_prefix=key).predictions.argmax(-1)
-        metrics = compute_metrics(preds, np.array(ds.labels))
-        metrics["confusion_matrix"] = confusion_matrix(ds.labels, preds, labels=LABEL_IDS).tolist()
-        if key == "test":
-            metrics["predictions"] = preds.tolist()
-        record[key] = metrics
-    record["config"] = {"model": model_cfg.model_dump(), "training": config.model_dump()}
-    record["environment"] = {
-        "torch": torch.__version__,
-        "transformers": transformers.__version__,
-        "device": torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu",
-    }
+    record |= score(
+        trainer,
+        {
+            "test": EmotionDataset(Path(ablation.test_path), tokenizer, max_len),
+            "synthetic_test": EmotionDataset(data_dir / SYNTHETIC_TEST_FILE, tokenizer, max_len),
+        },
+    )
+    record["config"] = run_config(model_cfg, config)
+    record["environment"] = run_environment()
 
-    if config.wandb.enabled:
-        import wandb
-
-        # The HF callback reuses an open W&B run, so close it or every run logs into the first.
-        wandb.finish()
-    if seed == config.training.seed:
-        trainer.save_model(str(MODEL_DIR / scenario))  # also saves the tokenizer
-        logger.info(f"Model saved -> {MODEL_DIR / scenario}")
-    shutil.rmtree(output_dir, ignore_errors=True)
+    close_run(trainer, config, seed, MODEL_DIR / scenario, output_dir)
     del trainer, model
     torch.cuda.empty_cache()
     return record
@@ -169,7 +156,7 @@ def verdict(
     candidate: str = CANDIDATE,
 ) -> bool | None:
     """
-    The proposal's pass rule, fixed before any result was seen (report-only, gates nothing).
+    The proposal's pass rule (report-only, gates nothing).
 
     Passes when the candidate's mean accuracy and mean F1-macro over `seeds` reach the
     thresholds AND, for every seed, the candidate's accuracy and F1-macro are not lower than
@@ -197,12 +184,19 @@ def verdict(
     return meets and not_lower
 
 
-def _mean_std(values: list[float]) -> dict:
+def mean_std(values: list[float]) -> dict[str, Any]:
+    """Mean, sample std (None for a single value) and the values themselves."""
     return {
         "mean": statistics.mean(values),
         "std": statistics.stdev(values) if len(values) > 1 else None,
         "values": values,
     }
+
+
+def format_stat(stat: dict[str, Any]) -> str:
+    """A `mean_std` record as "mean ± std", for the markdown tables."""
+    std = f" ± {stat['std']:.4f}" if stat["std"] is not None else ""
+    return f"{stat['mean']:.4f}{std}"
 
 
 def summarize(results_dir: Path, ablation: AblationParams, default_seed: int) -> dict:
@@ -223,7 +217,7 @@ def summarize(results_dir: Path, ablation: AblationParams, default_seed: int) ->
         for seed in seeds:
             path = results_dir / f"{scenario}_seed{seed}.json"
             if path.exists():
-                runs[(scenario, seed)] = json.loads(path.read_text(encoding="utf-8"))
+                runs[(scenario, seed)] = read_json(path)
 
     # Resumed runs may come from sessions with a different config: never mix them.
     by_config = {}
@@ -246,7 +240,7 @@ def summarize(results_dir: Path, ablation: AblationParams, default_seed: int) ->
         for split in ("test", "synthetic_test"):
             summary[split] = (
                 {
-                    m: _mean_std([runs[(scenario, s)][split][m] for s in done])
+                    m: mean_std([runs[(scenario, s)][split][m] for s in done])
                     for m in ablation.metrics
                 }
                 if done
@@ -288,9 +282,7 @@ def summarize(results_dir: Path, ablation: AblationParams, default_seed: int) ->
         },
     }
     results_dir.mkdir(parents=True, exist_ok=True)
-    (results_dir / "comparison.json").write_text(
-        json.dumps(comparison, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    write_json(results_dir / "comparison.json", comparison)
     (results_dir / "comparison.md").write_text(_markdown(comparison, ablation), encoding="utf-8")
     logger.info(f"Comparison -> {results_dir / 'comparison.json'}")
     return comparison
@@ -298,13 +290,7 @@ def summarize(results_dir: Path, ablation: AblationParams, default_seed: int) ->
 
 def _markdown(comparison: dict, ablation: AblationParams) -> str:
     """Human-readable tables of the comparison record."""
-
-    def cell(stat: dict) -> str:
-        std = f" ± {stat['std']:.4f}" if stat["std"] is not None else ""
-        return f"{stat['mean']:.4f}{std}"
-
-    verdict_text = {True: "PASS", False: "FAIL", None: "INCOMPLETE (runs missing)"}
-    lines = [f"# Ablation comparison — verdict: {verdict_text[comparison['verdict']]}", ""]
+    lines = [f"# Ablation comparison — verdict: {VERDICT_TEXT[comparison['verdict']]}", ""]
     lines += [f"Rule: {comparison['rule']}.", ""]
     for split, title in (
         ("test", "VSMEC test (main result)"),
@@ -317,7 +303,7 @@ def _markdown(comparison: dict, ablation: AblationParams) -> str:
             if summary[split] is None:
                 continue
             flag = {True: "met", False: "not met"}[summary["meets_thresholds"]]
-            metrics = " | ".join(cell(summary[split][m]) for m in ablation.metrics)
+            metrics = " | ".join(format_stat(summary[split][m]) for m in ablation.metrics)
             lines += [
                 f"| {scenario} | {len(summary['seeds_done'])}/{len(summary['seeds_planned'])} "
                 f"| {metrics} | {flag if split == 'test' else '-'} |"
@@ -325,7 +311,7 @@ def _markdown(comparison: dict, ablation: AblationParams) -> str:
         lines += [""]
     diffs = comparison[f"{CANDIDATE}_minus_{ablation.baseline}_per_seed"]
     if diffs:
-        lines += [f"## {CANDIDATE} − {ablation.baseline}, per seed (VSMEC test)", ""]
+        lines += [f"## {CANDIDATE} - {ablation.baseline}, per seed (VSMEC test)", ""]
         lines += ["| Seed | " + " | ".join(ablation.metrics) + " |"]
         lines += ["|---" * (len(ablation.metrics) + 1) + "|"]
         for seed, diff in diffs.items():
@@ -363,7 +349,7 @@ def run_ablation(
                 continue
             logger.info(f"=== {name}, seed {run_seed} ===")
             record = run_one(name, run_seed, model_cfg, config)
-            path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+            write_json(path, record)
             logger.info(
                 f"{name} seed {run_seed}: test accuracy={record['test']['accuracy']:.4f} "
                 f"f1_macro={record['test']['f1_macro']:.4f} -> {path}"

@@ -1,5 +1,5 @@
 """
-Fine-tune PhoBERT for 7-label emotion classification: one run (the ablation runner loops it).
+Fine-tune PhoBERT for 7-label emotion classification: one run (the runners loop it).
 
 Loss: focal loss (Lin et al., 2017) times inverse-frequency class weights, two of the three
 imbalance techniques the proposal names (the third, data augmentation, is the synthetic data of
@@ -10,27 +10,37 @@ selection on validation F1-macro, padding per batch.
 """
 
 import os
+import shutil
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
 import transformers
 from huggingface_hub.utils import disable_progress_bars
+from sklearn.metrics import confusion_matrix
+from sklearn.utils.class_weight import compute_class_weight
 from torch.utils.data import Dataset
 from transformers import (
+    AutoModelForSequenceClassification,
     EarlyStoppingCallback,
     PreTrainedModel,
     PreTrainedTokenizerBase,
     PrinterCallback,
     Trainer,
     TrainerCallback,
+    TrainerControl,
+    TrainerState,
     TrainingArguments,
+    set_seed,
 )
 
-from ..utils.config_schema import TrainingConfig
+from ..utils.config_schema import ModelParams, TrainingConfig
+from ..utils.emotion_constants import DEFAULT_EMOTION_LABELS, LABEL2ID
 from ..utils.logger import get_logger
-from ..utils.metrics import compute_metrics_for_trainer
+from ..utils.metrics import LABEL_IDS, compute_metrics, compute_metrics_for_trainer
 
 logger = get_logger("trainer")
 
@@ -38,7 +48,9 @@ logger = get_logger("trainer")
 class EmotionDataset(Dataset):
     """A `text,label` CSV (text already word-segmented), tokenized once and left unpadded."""
 
-    def __init__(self, path: str | Path, tokenizer: PreTrainedTokenizerBase, max_length: int):
+    def __init__(
+        self, path: str | Path, tokenizer: PreTrainedTokenizerBase, max_length: int
+    ) -> None:
         frame = pd.read_csv(path)
         self.encodings = tokenizer(frame["text"].tolist(), truncation=True, max_length=max_length)
         self.labels = frame["label"].tolist()
@@ -46,7 +58,7 @@ class EmotionDataset(Dataset):
     def __len__(self) -> int:
         return len(self.labels)
 
-    def __getitem__(self, idx: int) -> dict:
+    def __getitem__(self, idx: int) -> dict[str, Any]:
         item = {key: values[idx] for key, values in self.encodings.items()}
         item["labels"] = self.labels[idx]
         return item
@@ -86,35 +98,58 @@ def focal_loss(
     return loss.sum() / num_items_in_batch
 
 
-def train_model(
+def balanced_class_weights(labels: list[int]) -> torch.Tensor:
+    """Inverse-frequency ("balanced") loss weight per class id, from the training labels."""
+    weights = compute_class_weight("balanced", classes=np.array(LABEL_IDS), y=labels)
+    return torch.tensor(weights, dtype=torch.float)
+
+
+def init_model(params: ModelParams, seed: int) -> PreTrainedModel:
+    """Load the pretrained encoder with a new classification head, seeded first so the head is."""
+    set_seed(seed)
+    return AutoModelForSequenceClassification.from_pretrained(
+        params.name,
+        num_labels=params.num_labels,
+        id2label=DEFAULT_EMOTION_LABELS,
+        label2id=LABEL2ID,
+    )
+
+
+def build_trainer(
     model: PreTrainedModel,
     tokenizer: PreTrainedTokenizerBase,
     train_dataset: EmotionDataset,
-    eval_dataset: EmotionDataset,
+    eval_dataset: EmotionDataset | dict[str, EmotionDataset],
     config: TrainingConfig,
     focal_gamma: float,
     class_weights: torch.Tensor | None,
     seed: int,
     output_dir: str | Path,
     run_name: str,
+    metric_for_best_model: str = "f1_macro",
 ) -> Trainer:
     """
-    Train until early stopping or num_epochs and load the best checkpoint (validation F1-macro).
+    Configure the Trainer of one run. Call train() on it, then `reload_best`.
+
+    Early stopping and the kept checkpoint follow `metric_for_best_model` on the validation
+    data. A dict of validation sets is logged per set (eval_<name>_<metric>), so the metric must
+    name the set to select on, e.g. "eval_vsmec_f1_macro".
 
     Args:
-        model: Freshly initialised classifier (seed it before creating it)
+        model: Freshly initialised classifier (`init_model`)
         tokenizer: Its tokenizer, also used to pad each batch
         train_dataset: Training data
-        eval_dataset: Validation data (early stopping + checkpoint selection)
+        eval_dataset: Validation data, or validation sets by name
         config: Training config
         focal_gamma: Focal loss gamma (model config)
         class_weights: Per-class loss weights, or None
         seed: Run seed (data order, dropout)
         output_dir: Checkpoint directory
         run_name: Name of the run in the experiment tracker
+        metric_for_best_model: Validation metric for early stopping and checkpoint selection
 
     Returns:
-        The trainer, holding the best model
+        The configured trainer, not trained yet
     """
     params = config.training
     if config.wandb.enabled:
@@ -141,7 +176,7 @@ def train_model(
         save_only_model=True,
         save_total_limit=config.logging.save_total_limit,
         load_best_model_at_end=True,
-        metric_for_best_model="f1_macro",
+        metric_for_best_model=metric_for_best_model,
         logging_steps=config.logging.log_steps,
         report_to=["wandb"] if config.wandb.enabled else "none",
         disable_tqdm=True,
@@ -164,8 +199,6 @@ def train_model(
     # disable_tqdm swaps the progress bars for a callback printing every log dict: EpochLogger
     # prints instead. The experiment tracker still receives every log.
     trainer.remove_callback(PrinterCallback)
-    trainer.train()
-    reload_best(trainer)
     return trainer
 
 
@@ -186,10 +219,71 @@ def reload_best(trainer: Trainer) -> None:
     trainer.model.load_state_dict(best.state_dict())
 
 
+def score(
+    trainer: Trainer, datasets: dict[str, EmotionDataset], suffix: str = ""
+) -> dict[str, dict[str, Any]]:
+    """
+    Metrics + confusion matrix of the trainer's current model on each dataset, keyed
+    <name><suffix>; the VSMEC test entries ("test") also keep the predictions.
+    """
+    record = {}
+    for name, ds in datasets.items():
+        key = f"{name}{suffix}"
+        # Own prefix per split, so trackers never show the synthetic score as test/*.
+        preds = trainer.predict(ds, metric_key_prefix=key).predictions.argmax(-1)
+        metrics = compute_metrics(preds, np.array(ds.labels))
+        metrics["confusion_matrix"] = confusion_matrix(ds.labels, preds, labels=LABEL_IDS).tolist()
+        if name == "test":
+            metrics["predictions"] = preds.tolist()
+        record[key] = metrics
+    return record
+
+
+def run_environment() -> dict[str, str]:
+    """Library versions and device, for the run record."""
+    return {
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "device": torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu",
+    }
+
+
+def close_run(
+    trainer: Trainer, config: TrainingConfig, seed: int, model_dir: Path, output_dir: Path
+) -> None:
+    """
+    Close the W&B run, save the model of the `training.seed` run and delete the checkpoints.
+
+    Args:
+        trainer: The trained trainer, holding the best model
+        config: Training config
+        seed: Run seed
+        model_dir: Where the model (and its tokenizer) is saved if seed == training.seed
+        output_dir: Checkpoint directory of the run
+    """
+    if config.wandb.enabled:
+        import wandb
+
+        # The HF callback reuses an open W&B run, so close it or every run logs into the first.
+        wandb.finish()
+    if seed == config.training.seed:
+        trainer.save_model(str(model_dir))  # also saves the tokenizer
+        logger.info(f"Model saved -> {model_dir}")
+    shutil.rmtree(output_dir, ignore_errors=True)
+
+
 class EpochLogger(TrainerCallback):
     """One log line per evaluation and one per run, in place of progress bars and log dicts."""
 
-    def on_evaluate(self, args, state, control, metrics=None, **kwargs):
+    def on_evaluate(
+        self,
+        args: TrainingArguments,
+        state: TrainerState,
+        control: TrainerControl,
+        metrics: dict[str, float] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        assert metrics is not None  # the Trainer always passes the evaluation metrics
         # eval_f1_macro, or eval_<set>_f1_macro when the Trainer evaluates a dict of sets
         prefix = next(key for key in metrics if key.endswith("f1_macro")).removesuffix("f1_macro")
         name = prefix.removeprefix("eval_").rstrip("_") or "val"
@@ -198,7 +292,13 @@ class EpochLogger(TrainerCallback):
         )
         logger.info(f"epoch {state.epoch:.0f}/{args.num_train_epochs:.0f} {name}: {values}")
 
-    def on_train_end(self, args, state, control, **kwargs):
+    def on_train_end(
+        self,
+        args: TrainingArguments,
+        state: TrainerState,
+        control: TrainerControl,
+        **kwargs: Any,
+    ) -> None:
         key = args.metric_for_best_model
         key = key if key.startswith("eval_") else f"eval_{key}"
         best = next(h["epoch"] for h in state.log_history if h.get(key) == state.best_metric)

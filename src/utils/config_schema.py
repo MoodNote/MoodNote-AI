@@ -10,14 +10,12 @@ the YAML does not repeat them. `ModelConfig` cross-checks `model.num_labels` aga
 that constant so the two cannot drift apart.
 """
 
-from __future__ import annotations
-
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal, Self
 
+import yaml
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from .config import load_config
 from .emotion_constants import DEFAULT_EMOTION_LABELS
 
 
@@ -25,6 +23,12 @@ class _Strict(BaseModel):
     """Base model that rejects unknown keys."""
 
     model_config = ConfigDict(extra="forbid")
+
+    @classmethod
+    def from_yaml(cls, path: str | Path) -> Self:
+        """Load a YAML config file and validate it against this schema."""
+        with Path(path).open(encoding="utf-8") as f:
+            return cls.model_validate(yaml.safe_load(f))
 
 
 # --------------------------------------------------------------------------- model_config.yaml
@@ -47,7 +51,7 @@ class ModelConfig(_Strict):
     preprocessing: ModelPreprocessingParams
 
     @model_validator(mode="after")
-    def _labels_are_consistent(self) -> ModelConfig:
+    def _labels_are_consistent(self) -> Self:
         expected = len(DEFAULT_EMOTION_LABELS)
         if self.model.num_labels != expected:
             raise ValueError(
@@ -109,7 +113,7 @@ class AblationParams(_Strict):
     min_f1_macro: float
 
     @model_validator(mode="after")
-    def _scenarios_are_consistent(self) -> AblationParams:
+    def _scenarios_are_consistent(self) -> Self:
         if self.baseline not in self.scenarios:
             raise ValueError(f"baseline {self.baseline!r} is not one of scenarios {self.scenarios}")
         unknown = set(self.multi_seed_scenarios) - set(self.scenarios)
@@ -124,8 +128,7 @@ class TrainingConfig(_Strict):
     scheduler: SchedulerParams
     logging: LoggingParams
     wandb: WandbParams
-    # Written for the phase 4 ablation runner; absent in earlier phases.
-    ablation: AblationParams | None = None
+    ablation: AblationParams
 
 
 # ----------------------------------------------------------------------------- api_config.yaml
@@ -159,7 +162,6 @@ class APIConfig(_Strict):
 
 
 class LLMModelParams(_Strict):
-    display_name: str
     hf_model_id: str
     exclude_labels: list[str]
 
@@ -171,7 +173,6 @@ class SplitRatios(_Strict):
 
 
 class GenerationParams(_Strict):
-    target_total_samples: int
     target_per_label: int
     split_ratios: SplitRatios
     load_in_4bit: bool
@@ -199,10 +200,6 @@ class LeakageGuardParams(_Strict):
     partial_match_min_words: int
 
 
-class PromptParams(_Strict):
-    instruction_template_id: str
-
-
 class DatagenConfig(_Strict):
     seed: int
     models: dict[str, LLMModelParams]
@@ -210,21 +207,13 @@ class DatagenConfig(_Strict):
     diversity_axes: DiversityAxes
     dedup: DedupParams
     leakage_guard: LeakageGuardParams
-    prompt: PromptParams
 
     @model_validator(mode="after")
-    def _targets_are_consistent(self) -> DatagenConfig:
+    def _models_are_consistent(self) -> Self:
         # Cross-LLM audit swaps the two generators (Qwen checks Llama and vice versa).
         if len(self.models) != 2:
             raise ValueError(f"models must list exactly 2 LLMs, got {sorted(self.models)}")
-        gen = self.generation
-        expected = gen.target_per_label * len(DEFAULT_EMOTION_LABELS)
-        if gen.target_total_samples != expected:
-            raise ValueError(
-                f"target_total_samples is {gen.target_total_samples} but target_per_label x "
-                f"{len(DEFAULT_EMOTION_LABELS)} labels = {expected}"
-            )
-        ratios = gen.split_ratios
+        ratios = self.generation.split_ratios
         if abs(ratios.train + ratios.validation + ratios.test - 1.0) > 1e-9:
             raise ValueError(f"split_ratios must sum to 1, got {ratios}")
         labels = set(DEFAULT_EMOTION_LABELS.values())
@@ -254,7 +243,7 @@ class ManualAuditParams(_Strict):
     min_cohens_kappa: float
 
     @model_validator(mode="after")
-    def _two_raters(self) -> ManualAuditParams:
+    def _two_raters(self) -> Self:
         if len(self.raters) != 2:
             raise ValueError(f"Cohen's Kappa needs exactly 2 raters, got {self.raters}")
         return self
@@ -293,13 +282,8 @@ def load_validated_configs(
         tuple: (ModelConfig, TrainingConfig, APIConfig)
     """
     config_path = Path(config_dir)
-    raw: dict[str, dict[str, Any]] = {
-        name: load_config(config_path / f"{name}_config.yaml")
-        for name in ("model", "training", "api")
-    }
-
     return (
-        ModelConfig(**raw["model"]),
-        TrainingConfig(**raw["training"]),
-        APIConfig(**raw["api"]),
+        ModelConfig.from_yaml(config_path / "model_config.yaml"),
+        TrainingConfig.from_yaml(config_path / "training_config.yaml"),
+        APIConfig.from_yaml(config_path / "api_config.yaml"),
     )
