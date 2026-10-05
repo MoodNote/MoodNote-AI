@@ -25,7 +25,6 @@ runs with the real_only and combined run JSONs in --baseline-dir, which must sha
 
 import argparse
 import json
-import sys
 import time
 from pathlib import Path
 
@@ -409,38 +408,6 @@ def run_sensitivity(
     return summarize(results_path, baseline_path, ablation)
 
 
-def _self_check() -> None:
-    """Assert `merge_history` and `pick_epoch`, run with --self-check."""
-
-    def evals(epoch: float, **f1: float) -> list[dict]:
-        return [
-            {
-                f"eval_{name}_loss": 1 - value,
-                f"eval_{name}_accuracy": value,
-                f"eval_{name}_f1_macro": value,
-                f"eval_{name}_runtime": 1.0,
-                "epoch": epoch,
-            }
-            for name, value in f1.items()
-        ]
-
-    log = [
-        {"loss": 1.2, "grad_norm": 3.0, "learning_rate": 1e-5, "epoch": 0.5},
-        *evals(1.0, vsmec=0.40, synthetic=0.90, pooled=0.60),
-        *evals(2.0, vsmec=0.45, synthetic=0.93, pooled=0.65),
-        *evals(3.0, vsmec=0.45, synthetic=0.96, pooled=0.70),
-        {"train_runtime": 10.0, "train_loss": 0.5, "epoch": 3.0},
-    ]
-    history = merge_history(log)
-    assert [row["epoch"] for row in history] == [1.0, 2.0, 3.0], history
-    expected_keys = {"epoch"} | {f"{n}_{m}" for n in VALIDATION_FILES for m in HISTORY_METRICS}
-    assert all(set(row) == expected_keys for row in history), history
-    # Tie at 0.45: the Trainer keeps the first epoch (it needs a strict gain), so must pick_epoch.
-    assert pick_epoch(history, "vsmec_f1_macro") == 2.0
-    assert pick_epoch(history, "pooled_f1_macro") == 3.0
-    logger.info("merge_history / pick_epoch: OK")
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config-dir", default="configs")
@@ -449,12 +416,8 @@ if __name__ == "__main__":
         "--baseline-dir", help="Ablation run JSONs (default: training_config ablation.results_dir)"
     )
     parser.add_argument("--results-dir", default=str(RESULTS_DIR))
-    parser.add_argument("--self-check", action="store_true", help="Check helpers and exit")
     args = parser.parse_args()
 
     setup_logger()
     quiet_logs()
-    if args.self_check:
-        _self_check()
-        sys.exit(0)
     run_sensitivity(args.config_dir, args.seed, args.baseline_dir, args.results_dir)

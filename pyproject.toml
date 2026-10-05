@@ -18,3 +18,7 @@ select = ["E", "W", "F", "I", "UP", "B", "SIM", "C4", "RET", "PIE", "RUF", "PERF
 ignore = [
     "E501",  # line length is handled by the formatter
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

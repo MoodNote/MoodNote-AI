@@ -4,6 +4,10 @@ Vietnamese keyword extraction using YAKE algorithm
 
 from __future__ import annotations
 
+# pyvi joins the syllables of a word with "_", which YAKE's tokenizer splits on and treats as
+# punctuation. This one is a letter to both, so a compound of any length stays one candidate.
+_WORD_JOINER = "\N{MODIFIER LETTER APOSTROPHE}"
+
 
 class VietnameseKeywordExtractor:
     """
@@ -32,7 +36,7 @@ class VietnameseKeywordExtractor:
         self.extractor = yake.KeywordExtractor(
             lan="vi",
             n=1,
-            dedupLim=0.5,
+            dedup_lim=0.5,
             top=max_keywords,
             features=None,
         )
@@ -53,7 +57,7 @@ class VietnameseKeywordExtractor:
         if not text or not text.strip():
             return []
 
-        keywords = self.extractor.extract_keywords(text)
+        keywords = self.extractor.extract_keywords(text.replace("_", _WORD_JOINER))
 
         # YAKE returns (keyword, score) — lower score = more important
-        return [kw[0].replace("_", " ") for kw in keywords[:n]]
+        return [kw[0].replace(_WORD_JOINER, " ") for kw in keywords[:n]]

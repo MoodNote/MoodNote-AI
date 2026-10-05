@@ -1,5 +1,4 @@
-# Lightweight dependency set for CI linting.
-# Test tooling (pytest + the libs the tests import) was dropped on request;
-# re-add pytest==9.0.2, pyyaml, pydantic, numpy, scikit-learn, yake when tests come back.
+# Lightweight dependency set for the CI lint job.
+# The CI test job installs the full requirements.txt (pytest included) instead.
 
 ruff==0.15.15

@@ -189,7 +189,12 @@ def run_acceptance_gate(
             "cohens_kappa_with_generated_label": {
                 qa.manual_audit.raters[0]: float(cohen_kappa_score(intended, rater_a)),
                 qa.manual_audit.raters[1]: float(cohen_kappa_score(intended, rater_b)),
-                "consensus": float(cohen_kappa_score(intended[agree], rater_a[agree])),
+                # None when the raters agree on no row: there is no consensus label to score.
+                "consensus": (
+                    float(cohen_kappa_score(intended[agree], rater_a[agree]))
+                    if agree.any()
+                    else None
+                ),
             },
             "agreement_per_generated_label": pd.DataFrame(
                 {
@@ -250,31 +255,15 @@ def run_acceptance_gate(
     return True
 
 
-def _self_check() -> None:
-    """Assert the four audit cases of `adjudicate`, run with --self-check."""
-    idx = ["a", "b", "c", "d"]
-    gen = pd.Series(["Enjoyment"] * 4, index=idx)
-    ra = pd.Series(["Enjoyment", "Sadness", "Enjoyment", "Sadness"], index=idx)
-    rb = pd.Series(["Enjoyment", "Sadness", "Fear", "Fear"], index=idx)
-    adjudicated, drop = adjudicate(ra, rb, gen)
-    assert adjudicated.to_dict() == {"b": "Sadness"}, adjudicated.to_dict()
-    assert drop == {"c", "d"}, drop
-    logger.info("adjudicate: 4/4 cases OK")
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", default="data/synthetic")
     parser.add_argument("--report", default="reports/qa_report.json")
     parser.add_argument("--qa-config", default="configs/qa_config.yaml")
     parser.add_argument("--model-config", default="configs/model_config.yaml")
-    parser.add_argument("--self-check", action="store_true", help="Check adjudicate() and exit")
     args = parser.parse_args()
 
     setup_logger()
-    if args.self_check:
-        _self_check()
-        sys.exit(0)
     sys.exit(
         0
         if run_acceptance_gate(args.data_dir, args.report, args.qa_config, args.model_config)

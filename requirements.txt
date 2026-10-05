@@ -42,6 +42,7 @@ yake==0.7.3
 
 # Development (linting, testing)
 ruff==0.15.15
+pytest==9.0.2
 pandas-stubs==3.0.5.260914 # type hints only, for Pylance/pyright
 httpx==0.28.1
 jupyter==1.1.1

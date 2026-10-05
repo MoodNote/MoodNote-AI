@@ -57,15 +57,3 @@ def compute_metrics_for_trainer(eval_pred: EvalPrediction) -> dict[str, float]:
     predictions, labels = eval_pred
     metrics = compute_metrics(predictions, labels)
     return {key: metrics[key] for key in ("accuracy", "f1_macro", "f1_weighted")}
-
-
-if __name__ == "__main__":
-    # Classes 4, 5 and 6 appear in neither y_true nor y_pred: without labels= sklearn drops
-    # them and per_class comes back with 4 entries.
-    y_true = np.array([0, 0, 1, 1, 2, 3])
-    y_pred = np.array([0, 1, 1, 1, 2, 3])
-
-    result = compute_metrics(y_pred, y_true)
-    assert len(result["per_class"]["f1"]) == len(LABEL_IDS), result["per_class"]
-    assert result["per_class"]["support"][6] == 0, result["per_class"]["support"]
-    print("metrics self-check OK")

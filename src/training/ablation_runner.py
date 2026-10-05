@@ -18,13 +18,11 @@ Afterwards every run JSON present is aggregated into <results_dir>/comparison.{j
 import argparse
 import json
 import statistics
-import sys
 import time
 from pathlib import Path
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 from transformers import AutoTokenizer
 
 from ..data.ablation import SYNTHETIC_TEST_FILE
@@ -41,7 +39,6 @@ from .trainer import (
     balanced_class_weights,
     build_trainer,
     close_run,
-    focal_loss,
     init_model,
     quiet_logs,
     reload_best,
@@ -357,53 +354,13 @@ def run_ablation(
     return summarize(results_dir, ablation, config.training.seed)
 
 
-def _self_check() -> None:
-    """Assert `verdict` and `focal_loss`, run with --self-check."""
-
-    def run(acc: float, f1: float) -> dict:
-        return {"accuracy": acc, "f1_macro": f1}
-
-    seeds = [42, 43, 44]
-    base = {42: run(0.64, 0.60), 43: run(0.65, 0.61), 44: run(0.63, 0.59)}
-    good = {42: run(0.66, 0.61), 43: run(0.66, 0.62), 44: run(0.65, 0.60)}
-    assert verdict({"real_only": base, "combined": good}, seeds, 0.65, 0.60, "real_only") is True
-    # Beats the baseline on every seed but misses the accuracy threshold.
-    weak_base = {s: run(r["accuracy"] - 0.05, r["f1_macro"]) for s, r in base.items()}
-    weak = {s: run(r["accuracy"] - 0.04, r["f1_macro"]) for s, r in good.items()}
-    assert (
-        verdict({"real_only": weak_base, "combined": weak}, seeds, 0.65, 0.60, "real_only") is False
-    )
-    # Thresholds met on the mean, but seed 44 has a lower F1-macro than the baseline.
-    one_loss = {**good, 44: run(0.65, 0.58)}
-    assert (
-        verdict({"real_only": base, "combined": one_loss}, seeds, 0.65, 0.60, "real_only") is False
-    )
-    missing = {s: r for s, r in good.items() if s != 44}
-    assert verdict({"real_only": base, "combined": missing}, seeds, 0.65, 0.60, "real_only") is None
-    logger.info("verdict: 4/4 cases OK")
-
-    logits, labels = torch.randn(8, 7), torch.randint(0, 7, (8,))
-    assert torch.allclose(focal_loss(logits, labels, 0.0), F.cross_entropy(logits, labels))
-    assert torch.allclose(
-        focal_loss(logits, labels, 2.0, num_items_in_batch=8), focal_loss(logits, labels, 2.0)
-    )
-    assert focal_loss(logits, labels, 2.0) < focal_loss(logits, labels, 0.0)
-    logger.info("focal_loss: 3/3 cases OK")
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config-dir", default="configs")
     parser.add_argument("--scenario", help="Only run this scenario")
     parser.add_argument("--seed", type=int, help="Only run this seed")
-    parser.add_argument(
-        "--self-check", action="store_true", help="Check verdict()/focal_loss() and exit"
-    )
     args = parser.parse_args()
 
     setup_logger()
     quiet_logs()
-    if args.self_check:
-        _self_check()
-        sys.exit(0)
     run_ablation(args.config_dir, args.scenario, args.seed)
