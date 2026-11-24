@@ -51,6 +51,22 @@ nhãn sinh); gate tự ghép lại theo mẫu seeded. Gate yêu cầu Cohen's Ka
 `configs/qa_config.yaml`; không đạt thì không ghi `accepted/` — sửa prompt trong
 `src/data/synthetic/prompts.py`, cất `data/synthetic/` của đợt cũ sang chỗ khác rồi sinh lại từ đầu.
 
+## Chạy API (phase 5)
+
+API phục vụ MoodNote-Backend bằng model seed 42 của kịch bản `combined`, lần chạy ablation có kết quả
+ở `reports/ablation/combined_seed42.json` (run 2, đã sửa lỗi LayerNorm): tải thư mục Drive
+`MyDrive/MoodNote-AI/ablation/models/combined/` về `models/` (`config.json`, `model.safetensors`, tokenizer
+nằm thẳng trong `models/`), rồi chạy:
+
+```bash
+.venv/Scripts/python.exe -m pytest tests/test_served_model.py   # model tải về đúng là run đó (≥ 99% dự đoán VSMEC test khớp)
+.venv/Scripts/python.exe -m src.api.app                         # host/port/model/device: configs/api_config.yaml
+```
+
+Swagger ở `http://localhost:8000/docs`. Không tải được model thì API vẫn chạy, `/health` báo `degraded`
+và các endpoint dự đoán trả 503. Đặc tả + changelog: `docs/api-spec-ai-service.md` (bản tiếng Anh nằm
+ở repo MoodNote-Backend, `docs/api-spec/api-spec-ai-service.md`).
+
 ## Chạy lint
 
 ```bash

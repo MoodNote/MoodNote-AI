@@ -147,15 +147,9 @@ class ApiModelParams(_Strict):
     max_batch_size: int
 
 
-class ApiPreprocessingParams(_Strict):
-    segmenter: str
-    max_length: int
-
-
 class APIConfig(_Strict):
     api: ApiServerParams
     model: ApiModelParams
-    preprocessing: ApiPreprocessingParams
 
 
 # ------------------------------------------------------------------------- datagen_config.yaml

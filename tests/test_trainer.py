@@ -1,4 +1,5 @@
 import logging
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -6,14 +7,18 @@ import pandas as pd
 import pytest
 import torch
 import torch.nn.functional as F
-from conftest import load_config
+from conftest import load_config, tiny_model
+from safetensors.torch import save_file
+from transformers import EarlyStoppingCallback, PrinterCallback
 
 from src.training.trainer import (
     EmotionDataset,
     EpochLogger,
     balanced_class_weights,
+    build_trainer,
     close_run,
     focal_loss,
+    reload_best,
     score,
 )
 from src.utils.config_schema import TrainingConfig
@@ -95,11 +100,72 @@ def test_score_keeps_predictions_of_the_test_set_only():
     assert record["synthetic_test_as_loaded"]["accuracy"] == 1.0
 
 
+def training_config(wandb: bool = False) -> TrainingConfig:
+    config = load_config("training_config.yaml")
+    config["wandb"]["enabled"] = wandb
+    return TrainingConfig.model_validate(config)
+
+
+def test_reload_best_restores_a_checkpoint_saved_with_legacy_layernorm_names(tmp_path):
+    torch.manual_seed(0)
+    best = tiny_model()
+    with torch.no_grad():
+        for param in best.parameters():
+            param.uniform_()  # LayerNorm starts at 1/0 in every model: make the best one differ
+    best.config.save_pretrained(tmp_path)
+    # transformers 5.3 writes PhoBERT's LayerNorm as gamma/beta; a raw load_state_dict skips them.
+    legacy = {
+        key.replace("LayerNorm.weight", "LayerNorm.gamma").replace(
+            "LayerNorm.bias", "LayerNorm.beta"
+        ): value
+        for key, value in best.state_dict().items()
+    }
+    assert any(key.endswith("LayerNorm.gamma") for key in legacy)
+    save_file(legacy, tmp_path / "model.safetensors", metadata={"format": "pt"})
+    last_epoch = tiny_model()
+
+    reload_best(
+        SimpleNamespace(
+            model=last_epoch, state=SimpleNamespace(best_model_checkpoint=str(tmp_path))
+        )
+    )
+
+    for key, value in best.state_dict().items():
+        assert torch.equal(last_epoch.state_dict()[key], value), key
+
+
+def test_build_trainer_wires_the_loss_selection_and_callbacks(tmp_path, batch):
+    config = training_config()
+    weights = torch.arange(1.0, 8.0)
+    trainer = build_trainer(
+        tiny_model(),
+        None,
+        [],
+        {},
+        config,
+        2.0,
+        weights,
+        42,
+        tmp_path,
+        "run",
+        metric_for_best_model="eval_vsmec_f1_macro",
+    )
+
+    assert trainer.args.metric_for_best_model == "eval_vsmec_f1_macro"
+    assert trainer.args.report_to == []
+    callbacks = trainer.callback_handler.callbacks
+    assert not any(isinstance(c, PrinterCallback) for c in callbacks)
+    assert any(isinstance(c, EpochLogger) for c in callbacks)
+    early = next(c for c in callbacks if isinstance(c, EarlyStoppingCallback))
+    assert early.early_stopping_patience == config.training.early_stopping_patience
+    logits, labels = batch
+    loss = trainer.compute_loss_func(SimpleNamespace(logits=logits), labels)
+    assert torch.allclose(loss, focal_loss(logits, labels, 2.0, weights))
+
+
 @pytest.mark.parametrize(("seed", "saved"), [(42, True), (43, False)])
 def test_close_run_saves_only_the_default_seed_model(tmp_path, seed, saved):
-    config = load_config("training_config.yaml")
-    config["wandb"]["enabled"] = False
-    config = TrainingConfig.model_validate(config)
+    config = training_config()
     output_dir = tmp_path / "checkpoints"
     (output_dir / "checkpoint-1").mkdir(parents=True)
     saves = []
@@ -110,6 +176,13 @@ def test_close_run_saves_only_the_default_seed_model(tmp_path, seed, saved):
 
     assert saves == ([str(tmp_path / "model")] if saved else [])
     assert not output_dir.exists()
+
+
+def test_close_run_finishes_the_wandb_run(tmp_path, monkeypatch):
+    finished = []
+    monkeypatch.setitem(sys.modules, "wandb", SimpleNamespace(finish=lambda: finished.append(1)))
+    close_run(SimpleNamespace(), training_config(wandb=True), 43, tmp_path, tmp_path / "ckpt")
+    assert finished == [1]
 
 
 @pytest.fixture

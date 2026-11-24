@@ -27,9 +27,7 @@ data/synthetic/raw/
 data/synthetic/filtered/
 
 # Models
-models/checkpoints/
-models/best_model/
-models/ablation/
+models/
 
 # Logs
 logs/
@@ -76,3 +74,5 @@ Makefile
 
 #Text
 *.txt
+# Data file read by src/utils/keyword_extractor.py
+!src/utils/vietnamese_stopwords.txt
