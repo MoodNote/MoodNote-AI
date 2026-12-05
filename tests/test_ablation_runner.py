@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
-from conftest import CONFIG_DIR
+from conftest import CONFIG_DIR, run_cli
 
 from src.inference.predictor import EmotionPredictor
 from src.training.ablation_runner import (
@@ -54,6 +54,17 @@ def test_verdict_fails_when_one_seed_loses_to_baseline():
     assert check({**GOOD, 44: scores(0.65, 0.58)}) is False
 
 
+def test_verdict_passes_at_the_thresholds_and_on_ties():
+    # "Not lower than": exactly the thresholds and exactly the baseline's scores pass.
+    edge = {s: scores(0.65, 0.60) for s in SEEDS}
+    assert check(edge, baseline=edge) is True
+
+
+def test_verdict_fails_when_accuracy_drops_on_one_seed_even_if_f1_rises():
+    # Means still meet the thresholds; seed 43 trades accuracy below the baseline for F1.
+    assert check({**GOOD, 43: scores(0.64, 0.70)}) is False
+
+
 def test_verdict_is_none_while_a_run_is_missing():
     assert check({s: r for s, r in GOOD.items() if s != 44}) is None
 
@@ -69,6 +80,7 @@ def test_scenario_seeds():
 def test_mean_std():
     assert mean_std([0.5]) == {"mean": 0.5, "std": None, "values": [0.5]}
     assert mean_std([1.0, 2.0, 3.0])["std"] == 1.0
+    assert mean_std([0.6, 0.6])["std"] == 0.0
 
 
 def test_format_stat():
@@ -159,6 +171,19 @@ def test_run_ablation_trains_only_the_runs_without_a_json(tmp_path, write_config
     assert trained == [("synthetic_only", 42), ("combined", 42)]
     assert read_json(results_dir / "combined_seed42.json")["test"] == GOOD[42]
     assert comparison["scenarios"]["combined"]["seeds_done"] == [42]
+
+
+def test_cli_only_summarizes_when_every_run_is_done(tmp_path, write_config, monkeypatch):
+    results_dir = tmp_path / "results"
+    write_config("model_config.yaml")
+    write_config("api_config.yaml")
+    write_config("training_config.yaml", ablation={"results_dir": str(results_dir)})
+    write_runs(results_dir, all_runs(), config=run_config(*load_validated_configs(tmp_path)[:2]))
+    monkeypatch.setattr("src.training.trainer.quiet_logs", lambda: None)
+
+    run_cli(monkeypatch, "src.training.ablation_runner", "--config-dir", str(tmp_path))
+
+    assert read_json(results_dir / "comparison.json")["verdict"] is True
 
 
 def test_run_one_trains_saves_and_serves_the_model(tiny_run, write_config, monkeypatch):

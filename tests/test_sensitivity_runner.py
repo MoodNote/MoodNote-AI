@@ -1,7 +1,7 @@
 from pathlib import Path
 
 import pytest
-from conftest import CONFIG_DIR
+from conftest import CONFIG_DIR, run_cli
 
 from src.training.ablation_runner import CHECKPOINT_DIR, MODEL_DIR, run_config
 from src.training.sensitivity_runner import (
@@ -188,6 +188,24 @@ def test_run_sensitivity_trains_only_the_seeds_without_a_json(tmp_path, monkeypa
     assert run()["scenarios"][SCENARIO]["seeds_done"] == SEEDS
     assert trained == [43, 44]
     assert read_json(results_dir / f"{SCENARIO}_seed44.json")["config"] == config
+
+
+def test_cli_only_summarizes_when_every_seed_is_done(tmp_path, monkeypatch):
+    baseline_dir, results_dir = tmp_path / "ablation", tmp_path / "sensitivity"
+    config = run_config(MODEL_CFG, TRAINING_CFG)
+    write_baseline(baseline_dir, config=config)
+    write_sensitivity(results_dir, config=config)
+    monkeypatch.setattr("src.training.trainer.quiet_logs", lambda: None)
+
+    run_cli(
+        monkeypatch,
+        "src.training.sensitivity_runner",
+        *("--config-dir", str(CONFIG_DIR), "--baseline-dir", str(baseline_dir)),
+        *("--results-dir", str(results_dir)),
+    )
+
+    record = read_json(results_dir / "sensitivity.json")
+    assert record["scenarios"][SCENARIO]["seeds_done"] == SEEDS
 
 
 def test_run_one_selects_on_vsmec_val_and_scores_both_loads(tiny_run):

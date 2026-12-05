@@ -67,14 +67,16 @@ Swagger ở `http://localhost:8000/docs`. Không tải được model thì API v
 và các endpoint dự đoán trả 503. Đặc tả + changelog: `docs/api-spec-ai-service.md` (bản tiếng Anh nằm
 ở repo MoodNote-Backend, `docs/api-spec/api-spec-ai-service.md`).
 
-## Chạy lint
+## Chạy lint và test
 
 ```bash
 .venv/Scripts/python.exe -m ruff check .
 .venv/Scripts/python.exe -m ruff format --check .
+.venv/Scripts/python.exe -m pytest --cov=src --cov-report=term-missing
 ```
 
-Cài môi trường: `pip install -r requirements.txt` (đầy đủ, gồm torch/transformers) hoặc
-`pip install -r requirements-dev.txt` (chỉ ruff, giống CI).
+Cài môi trường: `pip install -r requirements.txt` (đầy đủ, gồm torch/transformers, cần cho test) hoặc
+`pip install -r requirements-dev.txt` (chỉ ruff, giống job lint của CI).
 
-Bộ test tạm gỡ theo yêu cầu chủ dự án — CI hiện chỉ lint.
+Test không cần mạng/GPU; `tests/test_served_model.py` tự skip khi chưa có `models/`. Coverage chỉ in ra
+để đọc, không đặt ngưỡng. CI chạy 2 job: `lint` và `test`.

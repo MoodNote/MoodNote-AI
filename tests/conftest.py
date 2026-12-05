@@ -1,6 +1,9 @@
 """Shared fixtures and fake-data builders."""
 
+import runpy
 import string
+import sys
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,6 +33,21 @@ CONFIG_DIR = Path(__file__).resolve().parent.parent / "configs"
 def load_config(name: str) -> dict[str, Any]:
     """The repo's real configs/<name> as a dict."""
     return yaml.safe_load((CONFIG_DIR / name).read_text(encoding="utf-8"))
+
+
+def run_cli(monkeypatch: pytest.MonkeyPatch, module: str, *args: str) -> None:
+    """
+    Run `python -m <module> <args>` in this process, skipping setup_logger (it writes logs/).
+
+    runpy executes the module afresh, so only what it imports from other modules can be
+    monkeypatched; its own functions run for real.
+    """
+    monkeypatch.setattr("src.utils.logger.setup_logger", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sys, "argv", [module, *args])
+    with warnings.catch_warnings():
+        # runpy warns that the tests already imported the module it is about to re-run.
+        warnings.filterwarnings("ignore", ".*found in sys.modules", RuntimeWarning)
+        runpy.run_module(module, run_name="__main__")
 
 
 @pytest.fixture

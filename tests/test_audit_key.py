@@ -1,5 +1,5 @@
 import pandas as pd
-from conftest import make_pool, write_pool
+from conftest import make_pool, run_cli, write_pool
 
 from src.qa.audit_key import export_audit_key
 from src.qa.manual_audit import draw_audit_sample
@@ -38,3 +38,17 @@ def test_export_audit_key(tmp_path, write_config):
     assert key["id"].tolist() == sample["id"].tolist()
     assert key["generated_label"].tolist() == sample["label"].tolist()
     assert key["auditor_label"].tolist() == ["Anger", "unparseable", *[""] * 18]
+
+
+def test_cli_exports_the_key(tmp_path, write_config, monkeypatch):
+    config = write_config("qa_config.yaml", manual_audit={"sample_size": 20})
+    pool = make_pool()
+    write_pool(tmp_path, pool)
+    (tmp_path / "audit").mkdir()
+    verdict = {"id": pool["id"][0], "text": pool["text"][0], "predicted_label": "Anger"}
+    write_jsonl(tmp_path / "audit" / "cross_llm.jsonl", [verdict])
+
+    run_cli(monkeypatch, "src.qa.audit_key", "--data-dir", str(tmp_path), "--config", str(config))
+
+    key = pd.read_excel(tmp_path / "audit" / "llm_labels.xlsx", dtype=str, keep_default_na=False)
+    assert len(key) == 20

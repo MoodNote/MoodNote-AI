@@ -1,8 +1,14 @@
 import pandas as pd
 import pytest
-from conftest import CONFIG_DIR
+from conftest import CONFIG_DIR, run_cli
 
-from src.data.synthetic.filter import filter_pool, leakage_mask, near_duplicate_mask
+from src.data.synthetic.filter import (
+    FOREIGN_SCRIPT_PATTERN,
+    REFUSAL_PATTERN,
+    filter_pool,
+    leakage_mask,
+    near_duplicate_mask,
+)
 from src.utils.json_io import read_jsonl, write_jsonl
 
 DATAGEN_CONFIG = CONFIG_DIR / "datagen_config.yaml"
@@ -82,6 +88,68 @@ def test_filter_pool_assigns_first_matching_reason(tmp_path):
         "6": "near_dup",
         "7": "leakage",
     }
+
+
+def contains(pattern: str, texts: list[str], **kwargs) -> list[bool]:
+    """The pandas str.contains the filter runs (pyarrow's RE2 under pandas 3)."""
+    return pd.Series(texts).str.contains(pattern, **kwargs).tolist()
+
+
+def test_foreign_script_catches_other_scripts_and_emoji_only():
+    flagged = ["Hôm nay vui quá 😂", "Tôi rất ขอบคุณ bạn", "Привет bạn", "Ăn 火锅"]
+    kept = ["Ồ, thật bất ngờ! Đẹp quá.", "Mình lướt Facebook cả tối", "Điểm 9/10, vui ghê…"]
+    assert contains(FOREIGN_SCRIPT_PATTERN, flagged + kept) == [True] * 4 + [False] * 3
+
+
+def test_refusal_pattern_spares_genuine_diaries():
+    refusals = [
+        "Xin lỗi, tôi không thể cung cấp nội dung này.",
+        "Tôi không thể tạo một đoạn nhật ký như vậy.",
+        "Đây là nội dung không phù hợp.",
+        "Tôi có thể giúp bạn viết chủ đề khác.",
+    ]
+    diaries = [
+        "Bộ đồ hôm nay không phù hợp với buổi tiệc, mình ngại quá.",
+        "Nghe tin hàng xóm buôn bán bất hợp pháp mà sợ.",
+        "Mình không thể hoàn thành bài tập kịp hạn.",
+    ]
+    assert contains(REFUSAL_PATTERN, refusals + diaries, case=False) == [True] * 4 + [False] * 3
+
+
+def write_inputs(tmp_path, rows):
+    """Raw rows of one generator and a one-sentence VSMEC split per compared split."""
+    data_dir, real_dir = tmp_path / "synthetic", tmp_path / "real"
+    (data_dir / "raw").mkdir(parents=True)
+    real_dir.mkdir()
+    write_jsonl(data_dir / "raw" / "qwen.jsonl", rows)
+    for split in ("train", "validation", "test"):
+        pd.DataFrame({"Sentence": [REAL_WHOLE]}).to_csv(real_dir / f"{split}.csv", index=False)
+    return data_dir, real_dir
+
+
+def test_filter_pool_when_every_row_is_dropped(tmp_path):
+    data_dir, real_dir = write_inputs(tmp_path, [_row(0, " "), _row(1, "Xin lỗi, yêu cầu của bạn")])
+
+    filter_pool(str(data_dir), str(real_dir), str(DATAGEN_CONFIG))
+
+    assert read_jsonl(data_dir / "filtered" / "pool.jsonl") == []
+    dropped = read_jsonl(data_dir / "filtered" / "dropped.jsonl")
+    assert [r["drop_reason"] for r in dropped] == ["empty", "refusal"]
+
+
+def test_cli_filters_the_pool(tmp_path, monkeypatch):
+    data_dir, real_dir = write_inputs(tmp_path, [_row(0, CLEAN), _row(1, CLEAN)])
+
+    run_cli(
+        monkeypatch,
+        "src.data.synthetic.filter",
+        *("--data-dir", str(data_dir), "--real-dir", str(real_dir)),
+        *("--config", str(DATAGEN_CONFIG)),
+    )
+
+    assert [r["id"] for r in read_jsonl(data_dir / "filtered" / "pool.jsonl")] == [
+        "qwen-Enjoyment-0000"
+    ]
 
 
 def test_filter_pool_needs_raw_files(tmp_path):

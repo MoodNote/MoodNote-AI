@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 
 import pytest
+import yaml
+from conftest import load_config, run_cli
 from fastapi.testclient import TestClient
 
 from src.api.app import API_VERSION, app
@@ -105,6 +107,65 @@ def test_diary_of_only_whitespace_is_422(client):
     response = client.post("/predict/diary", json={"text": "  \n  "})
     assert response.status_code == 422
     assert response.json()["success"] is False
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/predict", {}),
+        ("/predict", {"text": None}),
+        ("/predict/batch", {"texts": []}),
+        ("/predict/diary", {"text": "vui", "keyword_count": 2}),
+        ("/predict/diary", {"text": "vui", "keyword_count": 11}),
+    ],
+)
+def test_invalid_bodies_are_422_in_fastapi_format(client, path, body):
+    # The spec keeps FastAPI's validation format for these; they are the only errors without
+    # the envelope.
+    response = client.post(path, json=body)
+    assert response.status_code == 422
+    assert set(response.json()) == {"detail"}
+
+
+def test_unknown_route_gets_the_error_envelope(client):
+    response = client.get("/nope")
+    assert response.status_code == 404
+    assert response.json() == {"success": False, "message": "Not Found"}
+
+
+def test_blank_texts_are_predicted_not_rejected(client):
+    # The spec only asks for at least one character.
+    single = client.post("/predict", json={"text": "   "})
+    batch = client.post("/predict/batch", json={"texts": ["", "vui"]})
+    assert single.status_code == batch.status_code == 200
+    assert single.json()["data"]["keywords"] == []
+    assert batch.json()["data"]["count"] == 2
+
+
+@pytest.mark.parametrize(("extra", "count"), [({}, 10), ({"keyword_count": 3}, 3)])
+def test_diary_keyword_count_reaches_the_extractor(client, predictor, monkeypatch, extra, count):
+    counts = []
+    monkeypatch.setattr(
+        predictor.keyword_extractor, "extract", lambda text, n: counts.append(n) or []
+    )
+    client.post("/predict/diary", json={"text": "Vui quá. Buồn quá.", **extra})
+    assert counts == [count]
+
+
+@pytest.mark.parametrize(("reload", "workers"), [(True, 1), (False, 3)])
+def test_cli_serves_the_app_with_the_api_config(tmp_path, monkeypatch, reload, workers):
+    config = load_config("api_config.yaml")
+    config["api"] |= {"reload": reload, "workers": 3}
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs" / "api_config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    calls = []
+    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: calls.append((app, kwargs)))
+
+    run_cli(monkeypatch, "src.api.app")
+
+    server = {"host": config["api"]["host"], "port": config["api"]["port"], "reload": reload}
+    assert calls == [("src.api.app:app", server | {"workers": workers})]
 
 
 @pytest.mark.parametrize(

@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 import torch
 from conftest import FakeModel, FakeTokenizer, load_config
+from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 from src.inference.predictor import (
     LABEL_NAMES,
@@ -51,6 +52,9 @@ def test_intensity_scales_the_emotion_probability_by_the_level():
         ("Mình buồn quáaaa", "Mình buồn quáaaa", 0.75),
         ("Mình BUỒN", "Mình BUỒN", 0.75),
         ("Mình hơi buồn quá", "Mình hơi buồn quá", 0.75),
+        ("Mình rất buồn, rất mệt", "Mình rất buồn , rất mệt", 0.75),  # one distinct word
+        ("Vui cực kỳ", "Vui cực_kỳ", 0.75),
+        ("Mình buồn!!!", "Mình buồn !!!", 0.75),
         ("Mình rất buồn!", "Mình rất buồn !", 0.95),
         ("Buồn quá trời, buồn kinh khủng", "Buồn quá trời , buồn kinh_khủng", 0.95),
     ],
@@ -67,6 +71,19 @@ def test_sentiment_score_averages_label_scores():
 def test_split_sentences_keeps_every_non_empty_sentence():
     text = "Hôm nay vui. Mai đi học!\nTối nay... buồn quá\r\nOk\n\n"
     assert split_sentences(text) == ["Hôm nay vui.", "Mai đi học!", "Tối nay", "buồn quá", "Ok"]
+
+
+@pytest.mark.parametrize(
+    ("text", "sentences"),
+    [
+        ("Ừ… buồn", ["Ừ…", "buồn"]),
+        ("Thật sao?! Ừ", ["Thật sao?!", "Ừ"]),
+        ("!!!", ["!!!"]),
+        ("vui\rbuồn", ["vui", "buồn"]),
+    ],
+)
+def test_split_sentences_edge_cases(text, sentences):
+    assert split_sentences(text) == sentences
 
 
 def test_predict_reads_scores_off_the_probabilities(predictor):
@@ -122,6 +139,35 @@ def test_predict_diary_combines_sentences(predictor):
     weighted = [(emotional, 0.75), (emotional, 0.55), (emotional, 0.55), (neutral, 0.55)]
     expected = sum(e * e * 100 * lv for e, lv in weighted) / sum(e for e, _ in weighted)
     assert result["overall_intensity"] == pytest.approx(expected, abs=0.01)
+
+
+def test_predict_diary_weights_sentences_by_confidence(predictor, monkeypatch):
+    sure = distribution(Sadness=0.9, Other=0.1)
+    unsure = distribution(Enjoyment=0.5, Fear=0.3, Other=0.2)
+    monkeypatch.setattr(predictor, "_probabilities", lambda segmented: np.stack([sure, unsure]))
+
+    result = predictor.predict_diary("Buồn. Vui.")
+
+    mean = (0.9 * sure + 0.5 * unsure) / 1.4
+    assert result["overall_emotion"] == "Sadness"
+    assert result["overall_confidence"] == round(mean[LABEL2ID["Sadness"]], 4)  # plain mean: 0.45
+    assert result["emotion_distribution"] == {
+        name: round(p, 2) for name, p in zip(LABEL_NAMES, mean, strict=True)
+    }
+
+
+def test_long_text_is_truncated_to_max_seq_length(tiny_phobert):
+    predictor = EmotionPredictor(
+        AutoModelForSequenceClassification.from_pretrained(tiny_phobert).eval(),
+        AutoTokenizer.from_pretrained(tiny_phobert),
+        ModelConfig.model_validate(load_config("model_config.yaml")),
+        device="cpu",
+        max_batch_size=2,
+        model_path=str(tiny_phobert),
+    )
+    # ~1200 letter tokens: past the model's 258 positions unless cut at max_seq_length (256).
+    result = predictor.predict("vui " * 400)
+    assert sum(result["probabilities"].values()) == pytest.approx(1.0)
 
 
 def test_diary_of_only_whitespace_raises(predictor):

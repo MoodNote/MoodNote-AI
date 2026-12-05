@@ -1,6 +1,6 @@
 import pandas as pd
 import pytest
-from conftest import CONFIG_DIR, make_pool, write_pool
+from conftest import CONFIG_DIR, make_pool, run_cli, write_pool
 
 from src.qa.acceptance_gate import adjudicate, read_rater_sheet, run_acceptance_gate
 from src.qa.cross_llm_audit import select_cross_llm_rows
@@ -142,6 +142,129 @@ def test_gate_fails_on_low_rater_agreement(tmp_path, gate, agree_every):
     consensus = report["manual_audit"]["cohens_kappa_with_generated_label"]["consensus"]
     assert (consensus is None) == (agree_every is None)
     assert not (tmp_path / "accepted").exists()
+
+
+def other_label(label: str) -> str:
+    labels = list(LABEL2ID)
+    return labels[(labels.index(label) + 1) % len(labels)]
+
+
+def write_custom_verdicts(tmp_path, selected, changes):
+    """Right, natural verdicts on `selected`, with `changes` (row id -> fields) applied."""
+    write_jsonl(
+        tmp_path / "audit" / "cross_llm.jsonl",
+        [
+            {"id": r.id, "text": r.text, "predicted_label": r.label, "natural": True}
+            | changes.get(r.id, {})
+            for r in selected.itertuples()
+        ],
+    )
+
+
+def test_gate_fails_on_low_cross_llm_kappa(tmp_path, gate):
+    sample, selected, write_raters, _, run = gate
+    write_raters(sample["label"].tolist(), sample["label"].tolist())
+    wrong = {r.id: {"predicted_label": other_label(r.label)} for r in selected.itertuples()}
+    write_custom_verdicts(tmp_path, selected, wrong)
+
+    assert run() is False
+    assert read_json(tmp_path / "qa_report.json")["cross_llm_audit"]["cohens_kappa"] < 0.7
+    assert not (tmp_path / "accepted").exists()
+
+
+def test_gate_fails_on_too_many_unnatural_rows(tmp_path, gate):
+    sample, selected, write_raters, _, run = gate
+    write_raters(sample["label"].tolist(), sample["label"].tolist())
+    write_custom_verdicts(tmp_path, selected, {i: {"natural": False} for i in selected["id"][:5]})
+
+    assert run() is False
+    report = read_json(tmp_path / "qa_report.json")["cross_llm_audit"]
+    assert report["unnatural_rate"] == pytest.approx(5 / 35)
+    assert report["cohens_kappa"] == 1.0
+
+
+def test_unparseable_verdicts_count_as_unnatural_and_are_dropped(tmp_path, gate):
+    sample, selected, write_raters, _, run = gate
+    write_raters(sample["label"].tolist(), sample["label"].tolist())
+    unparseable = selected["id"][:2].tolist()
+    nothing = {"predicted_label": None, "natural": None}
+    write_custom_verdicts(tmp_path, selected, dict.fromkeys(unparseable, nothing))
+
+    assert run() is True
+
+    report = read_json(tmp_path / "qa_report.json")["cross_llm_audit"]
+    assert report["unparseable"] == 2
+    assert report["unnatural_rate"] == pytest.approx(2 / 35)
+    assert report["flagged_rows"] == 2
+    accepted = set(pd.read_csv(tmp_path / "accepted" / "accepted.csv")["id"])
+    assert len(accepted) == 68
+    assert not set(unparseable) & accepted
+
+
+@pytest.mark.parametrize("drop_flagged", [True, False])
+def test_raters_agreeing_outrank_the_auditor_label(tmp_path, gate, write_config, drop_flagged):
+    write_config(
+        "qa_config.yaml",
+        manual_audit={"sample_size": 20},
+        cross_llm_audit={"audit_fraction": 0.5},
+        acceptance={"drop_cross_llm_flagged": drop_flagged},
+    )
+    sample, selected, write_raters, _, run = gate
+    write_raters(sample["label"].tolist(), sample["label"].tolist())
+    audited_by_raters = selected["id"].isin(sample["id"])
+    both = selected.loc[audited_by_raters].iloc[0]  # the raters agree with its generated label
+    auditor_only = selected.loc[~audited_by_raters].iloc[0]
+    write_custom_verdicts(
+        tmp_path,
+        selected,
+        {r.id: {"predicted_label": other_label(r.label)} for r in (both, auditor_only)},
+    )
+
+    assert run() is True
+
+    assert read_json(tmp_path / "qa_report.json")["cross_llm_audit"]["flagged_rows"] == 1
+    accepted = set(pd.read_csv(tmp_path / "accepted" / "accepted.csv")["id"])
+    assert both["id"] in accepted
+    assert (auditor_only["id"] in accepted) is not drop_flagged
+
+
+def test_last_verdict_on_a_text_wins(tmp_path, gate):
+    sample, selected, write_raters, _, run = gate
+    write_raters(sample["label"].tolist(), sample["label"].tolist())
+    first = selected.iloc[:1]
+    write_custom_verdicts(tmp_path, selected, {})
+    stale_then_fresh = [
+        {"id": r.id, "text": r.text, "predicted_label": other_label(r.label), "natural": False}
+        for r in first.itertuples()
+    ] + [
+        {"id": r.id, "text": r.text, "predicted_label": r.label, "natural": True}
+        for r in first.itertuples()
+    ]
+    write_jsonl(tmp_path / "audit" / "cross_llm.jsonl", stale_then_fresh, append=True)
+
+    assert run() is True
+    report = read_json(tmp_path / "qa_report.json")["cross_llm_audit"]
+    assert (report["n"], report["flagged_rows"]) == (35, 0)
+
+
+@pytest.mark.parametrize(("raters_agree", "code"), [(True, 0), (False, 1)])
+def test_cli_exit_code_is_the_verdict(tmp_path, gate, monkeypatch, raters_agree, code):
+    sample, selected, write_raters, write_verdicts, _ = gate
+    generated = sample["label"].tolist()
+    write_raters(generated, generated if raters_agree else [other_label(g) for g in generated])
+    write_verdicts(selected)
+
+    with pytest.raises(SystemExit) as exit_info:
+        run_cli(
+            monkeypatch,
+            "src.qa.acceptance_gate",
+            *("--data-dir", str(tmp_path), "--report", str(tmp_path / "cli_report.json")),
+            *("--qa-config", str(tmp_path / "qa_config.yaml")),
+            *("--model-config", str(MODEL_CONFIG)),
+        )
+
+    assert exit_info.value.code == code
+    assert read_json(tmp_path / "cli_report.json")["passed"] is raters_agree
 
 
 def test_gate_needs_a_verdict_on_the_current_text_of_every_selected_row(gate):

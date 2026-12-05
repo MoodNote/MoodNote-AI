@@ -1,5 +1,5 @@
 import pytest
-from conftest import make_pool, write_pool
+from conftest import make_pool, run_cli, write_pool
 
 from src.qa.cross_llm_audit import run_cross_llm_audit, select_cross_llm_rows
 from src.utils.config_schema import CrossLLMAuditParams
@@ -87,3 +87,29 @@ def test_run_cross_llm_audit_only_redoes_rows_whose_text_changed(tmp_path, audit
     assert "Nhật ký đã sửa sau lần audit đầu." in audited[0]
     last = read_jsonl(tmp_path / "audit" / "cross_llm.jsonl")[-1]
     assert (last["id"], last["text"]) == (row_id, "Nhật ký đã sửa sau lần audit đầu.")
+
+
+def test_cli_audits_with_the_named_auditor(tmp_path, write_config, monkeypatch):
+    write_pool(tmp_path, make_pool())
+    datagen = write_config("datagen_config.yaml")
+    qa = write_config("qa_config.yaml", cross_llm_audit=CFG.model_dump())
+
+    class FakeClient:
+        def __init__(self, model_id, load_in_4bit):
+            pass
+
+        def generate(self, batch_messages, max_new_tokens):
+            return [('{"label": "fear", "natural": true}', False)] * len(batch_messages)
+
+    monkeypatch.setattr("src.data.synthetic.llm_client.HFClient", FakeClient)
+
+    run_cli(
+        monkeypatch,
+        "src.qa.cross_llm_audit",
+        *("--auditor", "llama", "--data-dir", str(tmp_path)),
+        *("--datagen-config", str(datagen), "--qa-config", str(qa)),
+    )
+
+    rows = read_jsonl(tmp_path / "audit" / "cross_llm.jsonl")
+    assert rows
+    assert {(row["auditor"], row["predicted_label"]) for row in rows} == {("llama", "Fear")}

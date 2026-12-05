@@ -1,6 +1,7 @@
 from collections import Counter
 
 import pytest
+from conftest import run_cli
 
 from src.data.synthetic.generate import clean_output, generate
 from src.utils.emotion_constants import LABEL2ID
@@ -109,3 +110,23 @@ def test_generate_does_nothing_once_every_label_is_done(tmp_path, config, batche
     )
     generate("llama", per_label=2, data_dir=str(tmp_path), config_path=config)
     assert len(read_jsonl(output)) == 12
+
+
+def test_cli_generates_with_the_named_model(tmp_path, config, monkeypatch):
+    class FakeClient:
+        def __init__(self, model_id, load_in_4bit):
+            pass
+
+        def generate(self, batch_messages, **kwargs):
+            return [("Nhật ký.", False)] * len(batch_messages)
+
+    monkeypatch.setattr("src.data.synthetic.llm_client.HFClient", FakeClient)
+
+    run_cli(
+        monkeypatch,
+        "src.data.synthetic.generate",
+        *("--model", "qwen", "--per-label", "1", "--data-dir", str(tmp_path), "--config", config),
+    )
+
+    rows = read_jsonl(tmp_path / "raw" / "qwen.jsonl")
+    assert sorted(row["label"] for row in rows) == sorted(LABEL2ID)

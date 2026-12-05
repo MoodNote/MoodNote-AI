@@ -1,4 +1,7 @@
+import warnings
+
 import numpy as np
+from sklearn.exceptions import UndefinedMetricWarning
 from sklearn.metrics import accuracy_score, f1_score
 from transformers import EvalPrediction
 
@@ -27,6 +30,14 @@ def test_scores_match_sklearn_over_all_labels():
 def test_accepts_logits():
     logits = np.eye(len(LABEL_IDS))[Y_PRED] * 5.0
     assert compute_metrics(logits, Y_TRUE) == compute_metrics(Y_PRED, Y_TRUE)
+
+
+def test_single_class_predictions_score_zero_without_warnings():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UndefinedMetricWarning)
+        metrics = compute_metrics(np.zeros_like(Y_TRUE), Y_TRUE)
+    assert metrics["per_class"]["f1"] == [0.5] + [0.0] * 6
+    assert metrics["f1_macro"] == 0.5 / 7
 
 
 def test_trainer_metrics_are_the_scalar_ones():

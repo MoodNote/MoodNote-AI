@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 
 from src.utils.keyword_extractor import VietnameseKeywordExtractor, load_stopwords
@@ -59,3 +61,18 @@ def test_stopword_list_is_adjusted_for_diaries():
 
 def test_dedup_limit_reaches_yake(extractor):
     assert extractor.extractor.config["dedup_lim"] == 0.5
+
+
+def test_n_is_capped_at_max_keywords():
+    assert len(VietnameseKeywordExtractor(max_keywords=4).extract(TEXT, n=10)) == 4
+
+
+@pytest.mark.parametrize("text", ["! ! !", "😭 😭", "12 / 05", "..."])
+def test_text_without_words_gives_no_keywords(extractor, text):
+    assert extractor.extract(text) == []
+
+
+def test_missing_yake_says_how_to_install(monkeypatch):
+    monkeypatch.setitem(sys.modules, "yake", None)
+    with pytest.raises(ImportError, match="pip install yake"):
+        VietnameseKeywordExtractor()

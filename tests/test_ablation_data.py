@@ -1,6 +1,6 @@
 import pandas as pd
 import pytest
-from conftest import CONFIG_DIR
+from conftest import CONFIG_DIR, run_cli
 
 from src.data.ablation import SYNTHETIC_TEST_FILE, build_ablation_datasets, split_synthetic
 from src.utils.config_schema import SplitRatios
@@ -110,3 +110,17 @@ def test_misaligned_accepted_and_processed_is_rejected(ablation_paths):
     processed.iloc[::-1].to_csv(synthetic_dir / "processed.csv", index=False)
     with pytest.raises(ValueError, match="not row-aligned"):
         build_ablation_datasets(str(config), str(DATAGEN_CONFIG))
+
+
+def test_cli_builds_the_datasets(ablation_paths, monkeypatch):
+    config, _, out_dir = ablation_paths
+
+    run_cli(
+        monkeypatch,
+        "src.data.ablation",
+        *("--training-config", str(config), "--datagen-config", str(DATAGEN_CONFIG)),
+    )
+
+    for scenario in ("real_only", "synthetic_only", "combined"):
+        assert (out_dir / scenario / "train.csv").exists()
+    assert (out_dir / SYNTHETIC_TEST_FILE).exists()

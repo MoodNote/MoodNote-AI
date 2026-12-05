@@ -1,5 +1,6 @@
 import pandas as pd
 import pytest
+from conftest import run_cli
 from openpyxl import load_workbook
 
 from src.qa.sheet_convert import convert_sheet
@@ -47,3 +48,14 @@ def test_existing_xlsx_is_never_overwritten(tmp_path):
 def test_unknown_extension_is_rejected(tmp_path):
     with pytest.raises(ValueError, match=r"expected a \.csv or \.xlsx"):
         convert_sheet(tmp_path / "rater_a.txt")
+
+
+def test_cli_converts_every_path(tmp_path, monkeypatch):
+    paths = [tmp_path / "rater_a.csv", tmp_path / "rater_b.csv"]
+    for path in paths:
+        _write_csv(path)
+
+    run_cli(monkeypatch, "src.qa.sheet_convert", *map(str, paths))
+
+    assert (tmp_path / "rater_a.xlsx").exists()
+    assert (tmp_path / "rater_b.xlsx").exists()

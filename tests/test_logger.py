@@ -1,4 +1,5 @@
 import logging
+import re
 
 import pytest
 
@@ -42,6 +43,15 @@ def test_setup_logger_writes_file(logger_name, tmp_path):
     for handler in logger.handlers:
         handler.flush()
     assert "xin chào" in (tmp_path / "run.log").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(("env", "files"), [("0", 0), ("1", 1)])
+def test_setup_logger_reads_log_to_file_from_env(logger_name, tmp_path, monkeypatch, env, files):
+    monkeypatch.setenv("MOODNOTE_LOG_TO_FILE", env)
+    setup_logger(logger_name, log_dir=str(tmp_path))
+    names = [path.name for path in tmp_path.iterdir()]
+    assert len(names) == files
+    assert all(re.fullmatch(rf"{logger_name}_\d{{8}}_\d{{6}}\.log", name) for name in names)
 
 
 def test_setup_logger_twice_does_not_duplicate_handlers(logger_name):

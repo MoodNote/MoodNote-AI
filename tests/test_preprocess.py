@@ -1,6 +1,8 @@
+import shutil
+
 import pandas as pd
 import pytest
-from conftest import CONFIG_DIR
+from conftest import CONFIG_DIR, run_cli
 
 from src.data.real.preprocess import VietnamesePreprocessor, preprocess_frame, preprocess_vsmec
 
@@ -72,3 +74,16 @@ def test_test_split_is_write_once(tmp_path):
     with pytest.raises(RuntimeError, match="fixed test set"):
         preprocess_vsmec(str(raw_dir), str(out_dir), str(MODEL_CONFIG))
     assert (out_dir / "test.csv").read_bytes() == written
+
+
+def test_cli_preprocesses_the_default_paths(tmp_path, monkeypatch):
+    (tmp_path / "data" / "real").mkdir(parents=True)
+    _write_raw(tmp_path / "data" / "real" / "raw")
+    (tmp_path / "configs").mkdir()
+    shutil.copy(MODEL_CONFIG, tmp_path / "configs")
+    monkeypatch.chdir(tmp_path)
+
+    run_cli(monkeypatch, "src.data.real.preprocess")
+
+    test = pd.read_csv(tmp_path / "data" / "real" / "processed" / "test.csv")
+    assert test.to_dict("records") == [{"text": "Tôi sợ quá", "label": 3}]

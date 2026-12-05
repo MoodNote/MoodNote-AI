@@ -1,12 +1,15 @@
 import logging
+import os
 import sys
 from types import SimpleNamespace
 
+import huggingface_hub.utils
 import numpy as np
 import pandas as pd
 import pytest
 import torch
 import torch.nn.functional as F
+import transformers
 from conftest import load_config, tiny_model
 from safetensors.torch import save_file
 from transformers import EarlyStoppingCallback, PrinterCallback
@@ -18,6 +21,7 @@ from src.training.trainer import (
     build_trainer,
     close_run,
     focal_loss,
+    quiet_logs,
     reload_best,
     score,
 )
@@ -161,6 +165,37 @@ def test_build_trainer_wires_the_loss_selection_and_callbacks(tmp_path, batch):
     logits, labels = batch
     loss = trainer.compute_loss_func(SimpleNamespace(logits=logits), labels)
     assert torch.allclose(loss, focal_loss(logits, labels, 2.0, weights))
+
+
+def unset_env(monkeypatch, name):
+    """Remove `name` from the environment and restore it after the test, even if code sets it."""
+    monkeypatch.setenv(name, "")
+    monkeypatch.delenv(name)
+
+
+def test_build_trainer_names_the_wandb_project(tmp_path, monkeypatch):
+    unset_env(monkeypatch, "WANDB_PROJECT")
+    config = training_config(wandb=True)
+
+    trainer = build_trainer(tiny_model(), None, [], {}, config, 2.0, None, 42, tmp_path, "run")
+
+    assert trainer.args.report_to == ["wandb"]
+    assert os.environ["WANDB_PROJECT"] == config.wandb.project
+
+
+def test_quiet_logs_silences_transformers_and_wandb(monkeypatch):
+    unset_env(monkeypatch, "WANDB_SILENT")
+    verbosity = transformers.logging.get_verbosity()
+    try:
+        quiet_logs()
+        assert transformers.logging.get_verbosity() == transformers.logging.ERROR
+        assert not transformers.logging.is_progress_bar_enabled()
+        assert huggingface_hub.utils.are_progress_bars_disabled()
+        assert os.environ["WANDB_SILENT"] == "true"
+    finally:
+        transformers.logging.set_verbosity(verbosity)
+        transformers.logging.enable_progress_bar()
+        huggingface_hub.utils.enable_progress_bars()
 
 
 @pytest.mark.parametrize(("seed", "saved"), [(42, True), (43, False)])

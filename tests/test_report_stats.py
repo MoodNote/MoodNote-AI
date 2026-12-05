@@ -13,6 +13,7 @@ from src.qa.report_stats import (
     LABELS,
     SEEDS,
     auditor_stats,
+    main,
     per_label_stats,
     run_stability,
     significance,
@@ -20,7 +21,7 @@ from src.qa.report_stats import (
     vsmec_stats,
 )
 from src.utils.emotion_constants import LABEL2ID
-from src.utils.json_io import write_jsonl
+from src.utils.json_io import write_json, write_jsonl
 
 ENJOYMENT, SADNESS, ANGER, FEAR, DISGUST, OTHER = (
     LABEL2ID[n] for n in ("Enjoyment", "Sadness", "Anger", "Fear", "Disgust", "Other")
@@ -52,29 +53,37 @@ def test_vsmec_stats(tmp_path, logs):
     ]
 
 
-def test_auditor_stats(tmp_path, logs):
-    generated_predicted = [
-        ("Anger", "Sadness"),
-        ("Anger", "Sadness"),
-        ("Anger", "Anger"),
-        ("Fear", "Sadness"),
-        ("Other", "Sadness"),
-        ("Other", "Enjoyment"),
-        ("Other", "Other"),
-        ("Surprise", "Enjoyment"),
-        ("Sadness", "Sadness"),
-    ]
-    ids = [f"row-{i}" for i in range(len(generated_predicted))]
-    pool = [{"id": i, "label": g} for i, (g, _) in zip(ids, generated_predicted, strict=True)]
-    write_pool(tmp_path, pd.DataFrame([*pool, {"id": "not-audited", "label": "Sadness"}]))
-    (tmp_path / "audit").mkdir()
+# (generated, auditor-predicted) label of each cross-audited row.
+GENERATED_PREDICTED = [
+    ("Anger", "Sadness"),
+    ("Anger", "Sadness"),
+    ("Anger", "Anger"),
+    ("Fear", "Sadness"),
+    ("Other", "Sadness"),
+    ("Other", "Enjoyment"),
+    ("Other", "Other"),
+    ("Surprise", "Enjoyment"),
+    ("Sadness", "Sadness"),
+]
+
+
+def write_audit(synthetic_dir):
+    """A pool with GENERATED_PREDICTED's rows plus one never audited, and their verdicts."""
+    ids = [f"row-{i}" for i in range(len(GENERATED_PREDICTED))]
+    pool = [{"id": i, "label": g} for i, (g, _) in zip(ids, GENERATED_PREDICTED, strict=True)]
+    write_pool(synthetic_dir, pd.DataFrame([*pool, {"id": "not-audited", "label": "Sadness"}]))
+    (synthetic_dir / "audit").mkdir()
     write_jsonl(
-        tmp_path / "audit" / "cross_llm.jsonl",
+        synthetic_dir / "audit" / "cross_llm.jsonl",
         [
             {"id": i, "predicted_label": p}
-            for i, (_, p) in zip(ids, generated_predicted, strict=True)
+            for i, (_, p) in zip(ids, GENERATED_PREDICTED, strict=True)
         ],
     )
+
+
+def test_auditor_stats(tmp_path, logs):
+    write_audit(tmp_path)
 
     auditor_stats(tmp_path)
 
@@ -224,4 +233,69 @@ def test_run_stability(logs):
         "[5.1] run 1: mean dF1-macro combined - real_only -0.0200",
         "[5.1] run 2: mean dF1-macro combined - real_only -0.0067",
         "[5.3] run 1 vs run 2 identical predictions 75-100%, largest |dF1-macro| 0.020",
+    ]
+
+
+def test_main_prints_every_section(tmp_path, write_config, monkeypatch, logs):
+    real_dir, synthetic_dir = tmp_path / "real", tmp_path / "synthetic"
+    results_dir, run1_dir = tmp_path / "results", tmp_path / "run1"
+    labels = np.arange(14) % len(LABELS)
+    real_dir.mkdir()
+    for split in ("train", "validation", "test"):
+        frame = pd.DataFrame({"text": [f"câu số {i}" for i in range(14)], "label": labels})
+        frame.to_csv(real_dir / f"{split}.csv", index=False)
+
+    write_audit(synthetic_dir)
+    (synthetic_dir / "accepted").mkdir()
+    pd.DataFrame(
+        [("qwen", "ngắn (2-3 câu, khoảng 3-4 chữ)", "Hôm nay vui quá", "Enjoyment")],
+        columns=["model", "do_dai", "text", "label"],
+    ).to_csv(synthetic_dir / "accepted" / "accepted.csv", index=False)
+    pd.DataFrame({"text": ["Hôm_nay vui quá"]}).to_csv(
+        synthetic_dir / "accepted" / "processed.csv", index=False
+    )
+    monkeypatch.setattr(
+        "src.qa.report_stats.AutoTokenizer",
+        SimpleNamespace(from_pretrained=lambda name: lambda texts: {"input_ids": texts}),
+    )
+
+    combined = labels.copy()
+    combined[:2] = (labels[:2] + 1) % len(LABELS)  # 2 discordant texts for McNemar
+    for directory in (results_dir, run1_dir):
+        directory.mkdir()
+        for scenario, predictions, seeds in (
+            ("real_only", labels, SEEDS),
+            ("combined", combined, SEEDS),
+            ("synthetic_only", combined, (42,)),
+        ):
+            test = per_class_run(np.eye(len(LABELS), dtype=int) * 2, 0.6, 0.8)
+            test |= {"predictions": predictions.tolist(), "f1_macro": 0.6}
+            run = {"test": test, "synthetic_test": {"per_class": {"f1": [0.5] * len(LABELS)}}}
+            for seed in seeds:
+                write_json(directory / f"{scenario}_seed{seed}.json", run)
+
+    write_config("model_config.yaml")
+    write_config("api_config.yaml")
+    write_config(
+        "training_config.yaml",
+        ablation={
+            "real_dir": str(real_dir),
+            "results_dir": str(results_dir),
+            "test_path": str(real_dir / "test.csv"),
+        },
+    )
+
+    # Called directly, not through the CLI: its 1000 bootstrap rounds take ~20 s here.
+    monkeypatch.setattr("src.qa.report_stats.BOOTSTRAP_ROUNDS", 30)
+    main(str(synthetic_dir), str(run1_dir), str(tmp_path))
+
+    sections = [message.split("]")[0] + "]" for message in logs.messages]
+    assert list(dict.fromkeys(sections)) == [
+        "[1]",
+        "[2.3]",
+        "[2.4]",
+        "[4.3]",
+        "[4.4]",
+        "[5.1]",
+        "[5.3]",
     ]

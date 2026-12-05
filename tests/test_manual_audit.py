@@ -1,6 +1,6 @@
 import pandas as pd
 import pytest
-from conftest import make_pool, write_pool
+from conftest import make_pool, run_cli, write_pool
 
 from src.qa.manual_audit import draw_audit_sample, export_audit_sheets
 from src.utils.config_schema import ManualAuditParams, QAConfig
@@ -44,3 +44,14 @@ def test_export_never_overwrites_a_sheet(tmp_path, write_config):
     with pytest.raises(FileExistsError, match="rater_b"):
         export_audit_sheets(str(tmp_path), str(config))
     assert (tmp_path / "audit" / "rater_b.csv").read_text(encoding="utf-8") == "labels in progress"
+
+
+def test_cli_exports_the_sheets(tmp_path, write_config, monkeypatch):
+    config = write_config("qa_config.yaml", manual_audit={"sample_size": 20})
+    write_pool(tmp_path, make_pool())
+
+    run_cli(
+        monkeypatch, "src.qa.manual_audit", "--data-dir", str(tmp_path), "--config", str(config)
+    )
+
+    assert {p.name for p in (tmp_path / "audit").iterdir()} == {"rater_a.csv", "rater_b.csv"}
