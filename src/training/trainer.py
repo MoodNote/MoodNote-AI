@@ -1,315 +1,322 @@
 """
-Training utilities using Hugging Face Trainer API
+Fine-tune PhoBERT for 7-label emotion classification: one run (the runners loop it).
+
+Loss: focal loss (Lin et al., 2017) times inverse-frequency class weights, two of the three
+imbalance techniques the proposal names (the third, data augmentation, is the synthetic data of
+the combined scenario). Everything else is standard Hugging Face fine-tuning:
+AutoModelForSequenceClassification head, AdamW, linear warmup then the configured schedule
+(cosine), evaluation and checkpointing once per epoch, early stopping and best-checkpoint
+selection on validation F1-macro, padding per batch.
 """
 
-import math
+import os
 import shutil
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import pandas as pd
 import torch
 import torch.nn.functional as F
-import wandb
-from torch.optim import AdamW
+import transformers
+from huggingface_hub.utils import disable_progress_bars
+from sklearn.metrics import confusion_matrix
+from sklearn.utils.class_weight import compute_class_weight
+from torch.utils.data import Dataset
 from transformers import (
+    AutoModelForSequenceClassification,
     EarlyStoppingCallback,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+    PrinterCallback,
     Trainer,
     TrainerCallback,
+    TrainerControl,
+    TrainerState,
     TrainingArguments,
+    set_seed,
 )
 
+from ..utils.config_schema import ModelParams, TrainingConfig
+from ..utils.emotion_constants import DEFAULT_EMOTION_LABELS, LABEL2ID
 from ..utils.logger import get_logger
-from ..utils.metrics import compute_metrics_for_trainer
+from ..utils.metrics import LABEL_IDS, compute_metrics, compute_metrics_for_trainer
 
-logger = get_logger()
-
-
-class SaveBestOnlyCallback(TrainerCallback):
-    """Xóa các checkpoint không phải best ngay sau mỗi lần save."""
-
-    def on_save(self, args, state, control, **kwargs):
-        checkpoint = state.best_model_checkpoint
-        if not checkpoint or not args.output_dir:
-            return
-        output_dir = Path(args.output_dir)
-        best_ckpt = Path(checkpoint).resolve()
-        for ckpt in output_dir.glob("checkpoint-*"):
-            if ckpt.resolve() != best_ckpt:
-                shutil.rmtree(ckpt, ignore_errors=True)
+logger = get_logger("trainer")
 
 
-def create_training_arguments(
-    output_dir: str,
-    num_epochs=5,
-    batch_size=16,
-    learning_rate=3e-5,
-    warmup_steps=100,
-    weight_decay=0.01,
-    fp16=True,
-    seed=42,
-    log_steps=100,
-    eval_steps=500,
-    save_steps=500,
-    save_total_limit=3,
-    gradient_accumulation_steps=1,
-    wandb_config=None,
-):
+class EmotionDataset(Dataset):
+    """A `text,label` CSV (text already word-segmented), tokenized once and left unpadded."""
+
+    def __init__(
+        self, path: str | Path, tokenizer: PreTrainedTokenizerBase, max_length: int
+    ) -> None:
+        frame = pd.read_csv(path)
+        self.encodings = tokenizer(frame["text"].tolist(), truncation=True, max_length=max_length)
+        self.labels = frame["label"].tolist()
+
+    def __len__(self) -> int:
+        return len(self.labels)
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        item = {key: values[idx] for key, values in self.encodings.items()}
+        item["labels"] = self.labels[idx]
+        return item
+
+
+def focal_loss(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    gamma: float,
+    weight: torch.Tensor | None = None,
+    num_items_in_batch: torch.Tensor | int | None = None,
+) -> torch.Tensor:
     """
-    Create TrainingArguments for Hugging Face Trainer
+    Focal loss, optionally class-weighted: -w[y] * (1 - p_y)^gamma * log p_y.
+
+    p_y comes from the unweighted cross-entropy: the class weight scales the loss, it must not
+    change the probability the modulating factor is computed from.
 
     Args:
-        output_dir: Directory to save checkpoints
-        num_epochs: Number of training epochs
-        batch_size: Training batch size
-        learning_rate: Learning rate
-        warmup_steps: Number of warmup steps
-        weight_decay: Weight decay for optimizer
-        fp16: Whether to use mixed precision training
-        seed: Random seed
-        log_steps: Log every N steps
-        eval_steps: Evaluate every N steps
-        save_steps: Save checkpoint every N steps
-        save_total_limit: Maximum number of checkpoints to keep
-        wandb_config: Weights & Biases configuration
+        logits: (batch, num_labels)
+        labels: (batch,) class ids
+        gamma: Focusing parameter; 0 gives (weighted) cross-entropy
+        weight: Per-class weights, or None
+        num_items_in_batch: Items in the whole accumulated batch, passed by the Trainer while
+            training; the sum is divided by it so gradient accumulation equals one big batch.
+            None (evaluation) gives the plain mean.
 
     Returns:
-        TrainingArguments: Training arguments object
+        Scalar loss
     """
-    # Determine report_to
-    report_to = []
-    if wandb_config and wandb_config.get("enabled", True):
-        report_to.append("wandb")
+    ce = F.cross_entropy(logits.float(), labels, reduction="none")
+    loss = (1 - torch.exp(-ce)) ** gamma * ce
+    if weight is not None:
+        loss = loss * weight.to(loss.device)[labels]
+    if num_items_in_batch is None:
+        return loss.mean()
+    return loss.sum() / num_items_in_batch
 
-    import os
 
-    os.environ["TENSORBOARD_LOGGING_DIR"] = str(Path(output_dir) / "logs")
+def balanced_class_weights(labels: list[int]) -> torch.Tensor:
+    """Inverse-frequency ("balanced") loss weight per class id, from the training labels."""
+    weights = compute_class_weight("balanced", classes=np.array(LABEL_IDS), y=labels)
+    return torch.tensor(weights, dtype=torch.float)
 
+
+def init_model(params: ModelParams, seed: int) -> PreTrainedModel:
+    """Load the pretrained encoder with a new classification head, seeded first so the head is."""
+    set_seed(seed)
+    return AutoModelForSequenceClassification.from_pretrained(
+        params.name,
+        num_labels=params.num_labels,
+        id2label=DEFAULT_EMOTION_LABELS,
+        label2id=LABEL2ID,
+    )
+
+
+def build_trainer(
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizerBase,
+    train_dataset: EmotionDataset,
+    eval_dataset: EmotionDataset | dict[str, EmotionDataset],
+    config: TrainingConfig,
+    focal_gamma: float,
+    class_weights: torch.Tensor | None,
+    seed: int,
+    output_dir: str | Path,
+    run_name: str,
+    metric_for_best_model: str = "f1_macro",
+) -> Trainer:
+    """
+    Configure the Trainer of one run. Call train() on it, then `reload_best`.
+
+    Early stopping and the kept checkpoint follow `metric_for_best_model` on the validation
+    data. A dict of validation sets is logged per set (eval_<name>_<metric>), so the metric must
+    name the set to select on, e.g. "eval_vsmec_f1_macro".
+
+    Args:
+        model: Freshly initialised classifier (`init_model`)
+        tokenizer: Its tokenizer, also used to pad each batch
+        train_dataset: Training data
+        eval_dataset: Validation data, or validation sets by name
+        config: Training config
+        focal_gamma: Focal loss gamma (model config)
+        class_weights: Per-class loss weights, or None
+        seed: Run seed (data order, dropout)
+        output_dir: Checkpoint directory
+        run_name: Name of the run in the experiment tracker
+        metric_for_best_model: Validation metric for early stopping and checkpoint selection
+
+    Returns:
+        The configured trainer, not trained yet
+    """
+    params = config.training
+    if config.wandb.enabled:
+        os.environ.setdefault("WANDB_PROJECT", config.wandb.project)
     args = TrainingArguments(
-        output_dir=output_dir,
-        num_train_epochs=num_epochs,
-        per_device_train_batch_size=batch_size,
-        per_device_eval_batch_size=batch_size,
-        gradient_accumulation_steps=gradient_accumulation_steps,
-        learning_rate=learning_rate,
-        weight_decay=weight_decay,
-        fp16=fp16 and torch.cuda.is_available(),
+        output_dir=str(output_dir),
+        run_name=run_name,
         seed=seed,
-        warmup_steps=warmup_steps,
-        logging_steps=log_steps,
-        eval_strategy="steps",
-        eval_steps=eval_steps,
-        save_strategy="steps",
-        save_steps=save_steps,
-        save_total_limit=save_total_limit,
+        num_train_epochs=params.num_epochs,
+        per_device_train_batch_size=params.batch_size,
+        per_device_eval_batch_size=params.batch_size,
+        gradient_accumulation_steps=params.gradient_accumulation_steps,
+        learning_rate=params.learning_rate,
+        weight_decay=params.weight_decay,
+        warmup_steps=params.warmup_ratio,  # transformers 5: a value < 1 is a fraction of all steps
+        lr_scheduler_type=config.scheduler.type,
+        optim=config.optimizer.type,
+        adam_beta1=config.optimizer.betas[0],
+        adam_beta2=config.optimizer.betas[1],
+        adam_epsilon=config.optimizer.eps,
+        fp16=params.fp16 and torch.cuda.is_available(),
+        eval_strategy="epoch",
+        save_strategy="epoch",
+        save_only_model=True,
+        save_total_limit=config.logging.save_total_limit,
         load_best_model_at_end=True,
-        metric_for_best_model="f1_macro",
-        greater_is_better=True,
-        report_to=report_to,
-        dataloader_num_workers=0,
-        remove_unused_columns=False,
-        lr_scheduler_type="cosine",
+        metric_for_best_model=metric_for_best_model,
+        logging_steps=config.logging.log_steps,
+        report_to=["wandb"] if config.wandb.enabled else "none",
+        disable_tqdm=True,
     )
-
-    return args
-
-
-def init_wandb(config, project_name, run_name=None):
-    """
-    Initialize Weights & Biases
-
-    Args:
-        config: Training configuration
-        project_name: W&B project name
-        run_name: W&B run name (optional)
-    """
-    if run_name is None:
-        from datetime import datetime
-
-        run_name = f"phobert_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-
-    wandb.init(project=project_name, name=run_name, config=config)
-
-    logger.info(f"W&B initialized: {project_name}/{run_name}")
-
-
-class EmotionTrainer(Trainer):
-    """
-    Custom Trainer with Layer-wise LR Decay (LLRD) support.
-    When llrd_factor is set and model has get_parameter_groups(),
-    each BERT layer gets a progressively smaller learning rate.
-    """
-
-    def __init__(self, *args, llrd_factor=None, rdrop_alpha=0.0, **kwargs):
-        self.llrd_factor = llrd_factor
-        self.rdrop_alpha = rdrop_alpha
-        super().__init__(*args, **kwargs)
-
-    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
-        if self.rdrop_alpha > 0 and model.training:
-            # R-Drop: two forward passes with different dropout masks + KL divergence
-            # Ref: "R-Drop: Regularized Dropout for Neural Networks" (NeurIPS 2021)
-            outputs1 = model(**inputs)
-            outputs2 = model(**inputs)
-            loss = (outputs1.loss + outputs2.loss) / 2
-            p1 = F.softmax(outputs1.logits, dim=-1)
-            p2 = F.softmax(outputs2.logits, dim=-1)
-            kl = (
-                F.kl_div(F.log_softmax(outputs1.logits, dim=-1), p2, reduction="batchmean")
-                + F.kl_div(F.log_softmax(outputs2.logits, dim=-1), p1, reduction="batchmean")
-            ) / 2
-            loss = loss + self.rdrop_alpha * kl
-            return (loss, outputs1) if return_outputs else loss
-        outputs = model(**inputs)
-        return (outputs.loss, outputs) if return_outputs else outputs.loss
-
-    def create_optimizer(self, model=None):
-        model = model if model is not None else self.model
-        if self.llrd_factor and hasattr(model, "get_parameter_groups"):
-            assert model is not None
-            _model: Any = model
-            param_groups = _model.get_parameter_groups(
-                base_lr=self.args.learning_rate, llrd_factor=self.llrd_factor
-            )
-            # Build param_id → name map for correct no-decay detection
-            no_decay_names = ["bias", "LayerNorm.weight", "layer_norm.weight"]
-            param_to_name = {id(p): n for n, p in _model.named_parameters()}
-
-            optimizer_grouped_params = []
-            for group in param_groups:
-                wd_group = {"params": [], "lr": group["lr"], "weight_decay": self.args.weight_decay}
-                no_wd_group = {"params": [], "lr": group["lr"], "weight_decay": 0.0}
-                for param in group["params"]:
-                    name = param_to_name.get(id(param), "")
-                    if any(nd in name for nd in no_decay_names):
-                        no_wd_group["params"].append(param)
-                    else:
-                        wd_group["params"].append(param)
-                if wd_group["params"]:
-                    optimizer_grouped_params.append(wd_group)
-                if no_wd_group["params"]:
-                    optimizer_grouped_params.append(no_wd_group)
-
-            self.optimizer = AdamW(optimizer_grouped_params, eps=1e-8)
-            logger.info(
-                f"LLRD optimizer created with {len(param_groups)} layer groups (factor={self.llrd_factor})"
-            )
-            return self.optimizer
-        return super().create_optimizer()
-
-
-def train_model(
-    model,
-    train_dataset,
-    eval_dataset,
-    training_config,
-    output_dir="models/checkpoints",
-    use_wandb=True,
-):
-    """
-    Train PhoBERT model
-
-    Args:
-        model: PhoBERT model
-        train_dataset: Training dataset
-        eval_dataset: Validation dataset
-        training_config: Training configuration dictionary
-        output_dir: Directory to save checkpoints
-        use_wandb: Whether to use Weights & Biases
-
-    Returns:
-        Trainer: Trained model trainer
-    """
-    logger.info("Starting model training...")
-
-    # Create output directory
-    Path(output_dir).mkdir(parents=True, exist_ok=True)
-
-    # Initialize W&B if enabled
-    if use_wandb and training_config.get("wandb", {}).get("enabled", True):
-        init_wandb(
-            config=training_config,
-            project_name=training_config["wandb"]["project"],
-            run_name=training_config["wandb"].get("name"),
-        )
-
-    # Create training arguments
-    t_cfg = training_config["training"]
-    grad_accum = t_cfg.get("gradient_accumulation_steps", 1)
-    train_size = len(train_dataset)
-    if train_size == 0:
-        raise ValueError("Training dataset is empty.")
-
-    effective_batch_size = t_cfg["batch_size"] * grad_accum
-    steps_per_epoch = max(1, math.ceil(train_size / effective_batch_size))
-    total_steps = max(1, steps_per_epoch * t_cfg["num_epochs"])
-    warmup_ratio = t_cfg.get("warmup_ratio", 0.0)
-    if warmup_ratio > 0:
-        warmup_steps = max(1, int(total_steps * warmup_ratio))
-    else:
-        warmup_steps = t_cfg.get("warmup_steps", 100)
-
-    logger.info(
-        f"Training schedule: train_size={train_size}, effective_batch_size={effective_batch_size}, "
-        f"steps_per_epoch={steps_per_epoch}, total_steps={total_steps}, warmup_steps={warmup_steps}"
-    )
-
-    training_args = create_training_arguments(
-        output_dir=output_dir,
-        num_epochs=t_cfg["num_epochs"],
-        batch_size=t_cfg["batch_size"],
-        gradient_accumulation_steps=grad_accum,
-        learning_rate=float(t_cfg["learning_rate"]),
-        warmup_steps=warmup_steps,
-        weight_decay=t_cfg["weight_decay"],
-        fp16=t_cfg.get("fp16", True),
-        seed=t_cfg.get("seed", 42),
-        log_steps=training_config["logging"]["log_steps"],
-        eval_steps=training_config["logging"]["eval_steps"],
-        save_steps=training_config["logging"]["save_steps"],
-        save_total_limit=training_config["logging"]["save_total_limit"],
-        wandb_config=training_config.get("wandb"),
-    )
-
-    # LLRD config
-    llrd_factor = None
-    if t_cfg.get("use_llrd", False):
-        llrd_factor = t_cfg.get("llrd_factor", 0.9)
-        logger.info(f"Layer-wise LR Decay enabled (factor={llrd_factor})")
-
-    # R-Drop config (default disabled, enable in Stage 2 by setting rdrop_alpha > 0)
-    rdrop_alpha = t_cfg.get("rdrop_alpha", 0.0)
-    if rdrop_alpha > 0:
-        logger.info(f"R-Drop enabled (alpha={rdrop_alpha})")
-
-    # Early stopping patience from config
-    patience = t_cfg.get("early_stopping_patience", 5)
-
-    # Create trainer
-    trainer = EmotionTrainer(
+    trainer = Trainer(
         model=model,
-        args=training_args,
+        args=args,
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
+        processing_class=tokenizer,
+        compute_loss_func=lambda outputs, labels, num_items_in_batch=None: focal_loss(
+            outputs.logits, labels, focal_gamma, class_weights, num_items_in_batch
+        ),
         compute_metrics=compute_metrics_for_trainer,
-        callbacks=[EarlyStoppingCallback(early_stopping_patience=patience), SaveBestOnlyCallback()],
-        llrd_factor=llrd_factor,
-        rdrop_alpha=rdrop_alpha,
+        callbacks=[
+            EarlyStoppingCallback(early_stopping_patience=params.early_stopping_patience),
+            EpochLogger(),
+        ],
     )
-
-    # Train
-    logger.info("Training started...")
-    train_result = trainer.train()
-
-    # Log training results
-    logger.info("Training completed!")
-    logger.info(f"Training loss: {train_result.training_loss:.4f}")
-
-    # Evaluate on validation set
-    logger.info("Evaluating on validation set...")
-    eval_results = trainer.evaluate()
-
-    logger.info("Validation results:")
-    for key, value in eval_results.items():
-        logger.info(f"  {key}: {value:.4f}")
-
+    # disable_tqdm swaps the progress bars for a callback printing every log dict: EpochLogger
+    # prints instead. The experiment tracker still receives every log.
+    trainer.remove_callback(PrinterCallback)
     return trainer
+
+
+def reload_best(trainer: Trainer) -> None:
+    """
+    Load the best checkpoint into trainer.model, LayerNorm included.
+
+    transformers 5.3 saves PhoBERT's LayerNorm under the checkpoint's legacy names (gamma/beta),
+    and load_best_model_at_end restores the checkpoint with a raw load_state_dict that skips
+    them, leaving the last epoch's LayerNorm in the model. from_pretrained maps the names; the
+    strict load fails if any tensor does not match.
+
+    Args:
+        trainer: A trainer after train(), with load_best_model_at_end (its best checkpoint is
+            kept on disk whatever save_total_limit is)
+    """
+    best = type(trainer.model).from_pretrained(trainer.state.best_model_checkpoint)
+    trainer.model.load_state_dict(best.state_dict())
+
+
+def score(
+    trainer: Trainer, datasets: dict[str, EmotionDataset], suffix: str = ""
+) -> dict[str, dict[str, Any]]:
+    """
+    Metrics + confusion matrix of the trainer's current model on each dataset, keyed
+    <name><suffix>; the VSMEC test entries ("test") also keep the predictions.
+    """
+    record = {}
+    for name, ds in datasets.items():
+        key = f"{name}{suffix}"
+        # Own prefix per split, so trackers never show the synthetic score as test/*.
+        preds = trainer.predict(ds, metric_key_prefix=key).predictions.argmax(-1)
+        metrics = compute_metrics(preds, np.array(ds.labels))
+        metrics["confusion_matrix"] = confusion_matrix(ds.labels, preds, labels=LABEL_IDS).tolist()
+        if name == "test":
+            metrics["predictions"] = preds.tolist()
+        record[key] = metrics
+    return record
+
+
+def run_environment() -> dict[str, str]:
+    """Library versions and device, for the run record."""
+    return {
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "device": torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu",
+    }
+
+
+def close_run(
+    trainer: Trainer, config: TrainingConfig, seed: int, model_dir: Path, output_dir: Path
+) -> None:
+    """
+    Close the W&B run, save the model of the `training.seed` run and delete the checkpoints.
+
+    Args:
+        trainer: The trained trainer, holding the best model
+        config: Training config
+        seed: Run seed
+        model_dir: Where the model (and its tokenizer) is saved if seed == training.seed
+        output_dir: Checkpoint directory of the run
+    """
+    if config.wandb.enabled:
+        import wandb
+
+        # The HF callback reuses an open W&B run, so close it or every run logs into the first.
+        wandb.finish()
+    if seed == config.training.seed:
+        trainer.save_model(str(model_dir))  # also saves the tokenizer
+        logger.info(f"Model saved -> {model_dir}")
+    shutil.rmtree(output_dir, ignore_errors=True)
+
+
+class EpochLogger(TrainerCallback):
+    """One log line per evaluation and one per run, in place of progress bars and log dicts."""
+
+    def on_evaluate(
+        self,
+        args: TrainingArguments,
+        state: TrainerState,
+        control: TrainerControl,
+        metrics: dict[str, float] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        assert metrics is not None  # the Trainer always passes the evaluation metrics
+        # eval_f1_macro, or eval_<set>_f1_macro when the Trainer evaluates a dict of sets
+        prefix = next(key for key in metrics if key.endswith("f1_macro")).removesuffix("f1_macro")
+        name = prefix.removeprefix("eval_").rstrip("_") or "val"
+        values = " ".join(
+            f"{m} {metrics[prefix + m]:.4f}" for m in ("loss", "accuracy", "f1_macro")
+        )
+        logger.info(f"epoch {state.epoch:.0f}/{args.num_train_epochs:.0f} {name}: {values}")
+
+    def on_train_end(
+        self,
+        args: TrainingArguments,
+        state: TrainerState,
+        control: TrainerControl,
+        **kwargs: Any,
+    ) -> None:
+        key = args.metric_for_best_model
+        key = key if key.startswith("eval_") else f"eval_{key}"
+        best = next(h["epoch"] for h in state.log_history if h.get(key) == state.best_metric)
+        logger.info(
+            f"best epoch {best:.0f} ({key.removeprefix('eval_')} {state.best_metric:.4f}), "
+            f"stopped at epoch {state.epoch:.0f}/{args.num_train_epochs:.0f}"
+        )
+
+
+def quiet_logs() -> None:
+    """
+    Keep the console to the runners' INFO lines and EpochLogger.
+
+    Silences transformers warnings (all expected here: the new classifier head, the legacy
+    LayerNorm names reload_best handles, early stopping seeing one validation set at a time),
+    progress bars and W&B's console output. Errors still show; W&B still records every log.
+    """
+    transformers.logging.set_verbosity_error()
+    transformers.logging.disable_progress_bar()
+    disable_progress_bars()
+    os.environ.setdefault("WANDB_SILENT", "true")

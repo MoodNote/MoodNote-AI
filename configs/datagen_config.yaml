@@ -1,0 +1,73 @@
+seed: 42
+
+# Cả 2 model chạy trên Colab T4 qua HF transformers, cả thử prompt (quy mô nhỏ) lẫn sinh
+# hàng loạt. target_per_label của mỗi nhãn chia đều cho các model sinh nhãn đó (exclude_labels
+# loại bớt); cross-LLM audit hoán đổi 2 model.
+models:
+    # Trích dẫn [9] của thuyết minh ("The Llama 3 Herd of Models", arXiv 2407.21783) là bài công
+    # bố Llama 3.1.
+    llama:
+        hf_model_id: 'meta-llama/Llama-3.1-8B-Instruct' # gated: accept license Llama 3.1 trên HF + HF_TOKEN
+        # Disgust của Llama lệch sang hài hước/chê bai -> Qwen sinh toàn bộ 400 mẫu Disgust.
+        exclude_labels: ['Disgust']
+    qwen:
+        hf_model_id: 'Qwen/Qwen3-8B'
+        exclude_labels: []
+
+generation:
+    target_per_label: 400 # 7 nhãn x 400 = 2800
+    split_ratios:
+        train: 0.70
+        validation: 0.15
+        test: 0.15
+    load_in_4bit: true # 8B fp16 không vừa T4 16GB
+    batch_size: 16
+    # Sampling gắt hơn (0.9 / 0.95 / 1.15) làm Llama lẫn tiếng Anh/Trung. HF repetition_penalty
+    # phạt cả token trong prompt, mà tiếng Việt lặp âm tiết dày ("tôi", "không") nên bị đẩy sang
+    # token hiếm; 1.0 thì Llama lặp vòng -> 1.05 (nhẹ).
+    max_new_tokens: 400 # bản "dài" tới ~180 từ, 300 token sát ngưỡng cắt
+    temperature: 0.8
+    top_p: 0.9
+    repetition_penalty: 1.05
+    log_every_n_samples: 25
+
+# 3 trục đa dạng hóa đúng như thuyết minh nêu (văn phong, độ dài, ngữ cảnh). Biến thể
+# persona/tuổi tác nằm trong pool "van_phong"; biến thể chủ đề/tình huống nằm trong pool
+# "ngu_canh" — không thêm trục mới ngoài văn bản đã nộp.
+diversity_axes:
+    van_phong:
+        - 'tuổi teen, ngôn ngữ đời thường, nhiều từ viết tắt'
+        - 'người lớn, điềm tĩnh, câu văn đầy đủ'
+        - 'trang trọng, chỉn chu như viết thư'
+        - 'thân mật, xưng hô suồng sã như nói chuyện với bạn thân'
+        - 'hài hước, tự trào'
+        - 'nghiêm túc, trầm tư'
+    # Độ dài ghi cả số câu lẫn số "chữ" (= âm tiết, cách nói quen): "từ" bị hiểu 2 kiểu (từ ghép
+    # hoặc âm tiết).
+    do_dai:
+        - 'ngắn (2-3 câu, khoảng 30-60 chữ)'
+        - 'vừa (4-6 câu, khoảng 60-110 chữ)'
+        - 'dài (7-10 câu, khoảng 110-180 chữ)'
+    ngu_canh:
+        - 'học tập, thi cử'
+        - 'gia đình'
+        - 'tình bạn'
+        - 'công việc, thực tập'
+        - 'sức khỏe'
+        - 'mạng xã hội'
+        # Ngữ cảnh giữ trung tính: ngữ cảnh sẵn cảm xúc (vd. "thất tình") kéo lệch nhãn khi ghép
+        # với cảm xúc ngược chiều.
+        - 'chuyện tình cảm'
+        - 'chuyện nhỏ trong ngày'
+        - 'thời tiết, mùa trong năm'
+        - 'tài chính, chi tiêu'
+
+dedup:
+    near_dup_threshold: 92.0 # rapidfuzz token_sort_ratio (0-100), trong nội bộ pool synthetic
+
+leakage_guard:
+    near_dup_threshold: 90.0 # so với text thật VSMEC (train+validation+test)
+    compare_splits: ['train', 'validation', 'test']
+    # Ngoài so toàn chuỗi, câu VSMEC dài >= N từ còn được dò "nằm trong" nhật ký (partial_ratio)
+    # để bắt câu thật bị chèn nguyên văn; câu ngắn hơn quá chung chung nên chỉ so toàn chuỗi.
+    partial_match_min_words: 8

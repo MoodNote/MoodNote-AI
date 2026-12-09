@@ -1,1 +1,1 @@
-# Inference module
+# Emotion inference module

@@ -1,20 +1,24 @@
 [tool.ruff]
 line-length = 100
-target-version = "py310"
-extend-exclude = ["train_colab.ipynb", "data", "models", "logs"]
+target-version = "py314"
+extend-exclude = [
+    # The notebooks run on Colab's Python 3.12; py314 rewrites (PEP 758 except) would break them.
+    "*.ipynb",
+    # "./" anchors to the project root; a bare "data" would also skip src/data/.
+    "./data",
+    "./models",
+    "./logs",
+]
 
 [tool.ruff.lint]
-# E/W: pycodestyle, F: pyflakes, I: isort, UP: pyupgrade, B: flake8-bugbear
-select = ["E", "W", "F", "I", "UP", "B"]
+# E/W: pycodestyle, F: pyflakes, I: isort, UP: pyupgrade, B: flake8-bugbear, SIM: simplify,
+# C4: comprehensions, RET: returns, PIE: misc, RUF: ruff-specific, PERF: performance,
+# FURB: refurb, PTH: pathlib
+select = ["E", "W", "F", "I", "UP", "B", "SIM", "C4", "RET", "PIE", "RUF", "PERF", "FURB", "PTH"]
 ignore = [
     "E501",  # line length is handled by the formatter
 ]
 
-[tool.ruff.lint.per-file-ignores]
-# Scripts insert the repo root onto sys.path before importing project modules,
-# so their project imports intentionally come after that side-effecting code.
-"scripts/*.py" = ["E402"]
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+pythonpath = ["."]

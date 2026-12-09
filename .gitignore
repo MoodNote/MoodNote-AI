@@ -19,10 +19,15 @@ data/raw/
 data/processed/
 data/merged/
 data/cache/
+data/real/
+data/ablation/
+# Synthetic: raw generations and the filtered pool are regenerable intermediates; the rater
+# sheets (audit/) and the accepted dataset are research outputs and stay tracked.
+data/synthetic/raw/
+data/synthetic/filtered/
 
 # Models
-models/checkpoints/
-models/best_model/
+models/
 
 # Logs
 logs/
@@ -32,7 +37,7 @@ wandb/
 # Jupyter Notebook
 .ipynb_checkpoints/
 *.ipynb
-!train_colab.ipynb
+!notebooks/*.ipynb
 
 # IDE
 .vscode/
@@ -56,11 +61,18 @@ nul
 #AI
 .claude
 *.md
+.codegraph
 
-#Data
-./data
+#Document
+docs
 
 best_model
 
 *.bat
 Makefile
+
+
+#Text
+*.txt
+# Data file read by src/utils/keyword_extractor.py
+!src/utils/vietnamese_stopwords.txt

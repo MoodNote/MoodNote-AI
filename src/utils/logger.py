@@ -2,8 +2,6 @@
 Logging utilities
 """
 
-from __future__ import annotations
-
 import logging
 import os
 import sys
@@ -16,7 +14,9 @@ def _resolve_level(level: int | str | None) -> int:
     if level is None:
         level = os.getenv("MOODNOTE_LOG_LEVEL", "INFO")
     if isinstance(level, str):
-        return logging.getLevelName(level.upper())
+        # getLevelName() returns the string "Level FOO" for unknown names instead of raising,
+        # which only blows up later inside setLevel(). Fall back to INFO on a typo.
+        return logging.getLevelNamesMapping().get(level.upper(), logging.INFO)
     return level
 
 
@@ -80,17 +80,19 @@ def setup_logger(
 
 def get_logger(name: str = "moodnote") -> logging.Logger:
     """
-    Get existing logger or create new one
+    Get a child logger under the "moodnote" root.
+
+    Deliberately does not attach handlers: modules import this at module scope, and
+    configuring here would create a log file on every import. Entry points call
+    `setup_logger()` once; these loggers propagate up to it.
 
     Args:
-        name: Logger name
+        name: Logger name, relative to the "moodnote" root
 
     Returns:
         logging.Logger: Logger instance
     """
-    logger = logging.getLogger(name)
+    if name == "moodnote":
+        return logging.getLogger(name)
 
-    if not logger.handlers:
-        logger = setup_logger(name)
-
-    return logger
+    return logging.getLogger(f"moodnote.{name}")

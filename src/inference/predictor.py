@@ -1,332 +1,274 @@
 """
-Prediction utilities for emotion classification
+Emotion inference for the API: word-segment -> PhoBERT -> softmax, per text or per diary sentence.
 """
 
-from __future__ import annotations
-
+import itertools
 import re
+import threading
 import unicodedata
+from typing import Any, Self
 
 import numpy as np
 import torch
-
-from ..data.preprocess import VietnamesePreprocessor
-from ..models.model_utils import load_model
-from ..utils.emotion_constants import (
-    find_label_index_by_name,
-    normalize_emotion_labels,
-    normalize_sentiment_scores,
+from transformers import (
+    AutoModelForSequenceClassification,
+    AutoTokenizer,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
 )
+
+from ..data.real.preprocess import VietnamesePreprocessor
+from ..utils.config_schema import APIConfig, ModelConfig
+from ..utils.emotion_constants import DEFAULT_EMOTION_LABELS, DEFAULT_SENTIMENT_SCORES, LABEL2ID
 from ..utils.keyword_extractor import VietnameseKeywordExtractor
 from ..utils.logger import get_logger
 
-# Tokenizer sequence length (must match the value used during training).
-MAX_SEQ_LENGTH = 128
-# Minimum number of letter characters for a text to be worth analyzing
-# (filters out dates, numbers and punctuation-only strings).
-MIN_MEANINGFUL_LETTERS = 5
-# Default number of keywords returned for a single prediction.
+logger = get_logger("predictor")
+
+# Keywords returned per text by predict / predict_batch.
 DEFAULT_KEYWORD_COUNT = 5
+
+LABEL_NAMES = list(DEFAULT_EMOTION_LABELS.values())  # position = class id
+OTHER_ID = LABEL2ID["Other"]
+SENTIMENT_WEIGHTS = np.array([DEFAULT_SENTIMENT_SCORES[name] for name in LABEL_NAMES])
 
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+|\.\.\.\s+|\n+")
 
+# Words that strengthen or soften how an emotion is expressed, as pyvi tokens (a two-token phrase
+# is written with a space).
+INTENSIFIERS = {
+    "rất", "quá", "lắm", "cực", "cực_kỳ", "cực_kì", "vô_cùng", "siêu", "kinh_khủng", "khủng_khiếp",
+    "hết_sức", "thật_sự", "dã_man", "ghê_gớm", "tột_cùng", "điên", "xỉu", "nhất", "vl", "vcl", "vãi",
+}  # fmt: skip
+SOFTENERS = {
+    "hơi", "khá", "chút", "một_chút", "chút_xíu", "một_tí", "tí", "hình_như", "đôi_chút", "có vẻ",
+}  # fmt: skip
 
-logger = get_logger("predictor")
+
+def sentiment_score(probs: np.ndarray) -> float:
+    """-1..+1: the labels' sentiment scores averaged under the predicted distribution."""
+    return round(float(probs @ SENTIMENT_WEIGHTS), 4)
+
+
+def expression_level(text: str, segmented: str) -> float:
+    """
+    How strongly a text is worded, from 0.35 (softened) to 0.95 (strongly emphasised).
+
+    Emphasis cues: each distinct intensifier word, an exclamation mark, an emoji, a letter typed
+    three times in a row ("quáaaa") and a fully capitalised word of 3+ letters.
+
+    Args:
+        text: The text as written
+        segmented: The same text segmented by pyvi
+
+    Returns:
+        0.95 for two or more cues, 0.75 for one, else 0.35 with a softener and 0.55 without
+    """
+    tokens = segmented.lower().split()
+    words = set(tokens) | {f"{a} {b}" for a, b in itertools.pairwise(tokens)}
+    cues = len(words & INTENSIFIERS)
+    cues += "!" in text
+    cues += any(unicodedata.category(c) == "So" for c in text)
+    cues += any(
+        a.isalpha() and a.lower() == b.lower() == c.lower()
+        for a, b, c in zip(text, text[1:], text[2:], strict=False)
+    )
+    cues += any(len(w) >= 3 and w.isalpha() and w.isupper() for w in text.split())
+    # With p(Other) near 0 these levels land mid-band in SRS FR-12's Very strong, Strong, Weak
+    # and Medium intensity bands.
+    if cues >= 2:
+        return 0.95
+    if cues == 1:
+        return 0.75
+    return 0.35 if words & SOFTENERS else 0.55
+
+
+def intensity(probs: np.ndarray, level: float) -> float:
+    """0..100: the probability that the text carries an emotion (not Other) times its level."""
+    return round(float(1 - probs[OTHER_ID]) * 100 * level, 2)
+
+
+def split_sentences(text: str) -> list[str]:
+    """Split a diary into its non-empty sentences, on . ! ? … and line breaks."""
+    parts = _SENT_SPLIT_RE.split(text.replace("\r\n", "\n").replace("\r", "\n"))
+    return [p.strip() for p in parts if p.strip()]
 
 
 class EmotionPredictor:
-    """Emotion predictor with Vietnamese preprocessing"""
+    """PhoBERT emotion classifier with the training-time preprocessing, plus keyword extraction."""
 
     def __init__(
         self,
+        model: PreTrainedModel,
+        tokenizer: PreTrainedTokenizerBase,
+        model_cfg: ModelConfig,
+        *,
+        device: str,
+        max_batch_size: int,
         model_path: str,
-        device: str = "cpu",
-        segmenter: str = "pyvi",
-        emotion_labels: dict[int, str] | None = None,
-        sentiment_scores: dict[str, float] | None = None,
-        max_length: int = MAX_SEQ_LENGTH,
     ) -> None:
         """
-        Initialize predictor
-
         Args:
-            model_path: Path to saved model
-            device: Device to run inference on
-            segmenter: Vietnamese word segmenter to use
-            emotion_labels: Dictionary mapping label indices to names
-            sentiment_scores: Dictionary mapping emotion names to sentiment values (-1 to +1)
-            max_length: Tokenizer max sequence length (must match training)
+            model: Sequence classifier in eval mode, already on `device`
+            tokenizer: Its tokenizer
+            model_cfg: Model config; its preprocessing and max_seq_length are the training ones
+            device: Device the model runs on
+            max_batch_size: Most texts per forward pass
+            model_path: Where the model was loaded from
         """
+        self.model = model
+        self.tokenizer = tokenizer
         self.device = device
+        self.max_batch_size = max_batch_size
         self.model_path = model_path
-        self.max_length = max_length
-
-        self.emotion_labels = normalize_emotion_labels(emotion_labels)
-        self.other_label_index = find_label_index_by_name(self.emotion_labels, "Other")
-        if self.other_label_index is None:
-            logger.warning(
-                'No "Other" label found in emotion_labels; low-confidence fallback is disabled.'
-            )
-
-        self.sentiment_scores = normalize_sentiment_scores(sentiment_scores)
-
-        # Load model and tokenizer
-        logger.info(f"Loading model from {model_path}...")
-        self.model, self.tokenizer = load_model(model_path, device=device)
-
-        # Initialize preprocessor
-        self.preprocessor = VietnamesePreprocessor(segmenter=segmenter)
-
-        # Initialize keyword extractor (FR-13)
+        self.max_length = model_cfg.model.max_seq_length
+        self.lowercase = model_cfg.preprocessing.lowercase
+        self.preprocessor = VietnamesePreprocessor(segmenter=model_cfg.preprocessing.segmenter)
+        # pyvi's CRF tagger keeps the sequence between two C calls (set, then viterbi), so two
+        # threads of the API's pool must not segment at the same time.
+        self._segment_lock = threading.Lock()
         self.keyword_extractor = VietnameseKeywordExtractor(max_keywords=10)
 
-        logger.info("Predictor initialized successfully!")
-
-    def preprocess_text(self, text: str) -> str:
+    @classmethod
+    def from_config(cls, api: APIConfig, model_cfg: ModelConfig) -> Self:
         """
-        Preprocess Vietnamese text
+        Load the model saved at api.model.path (Hugging Face format, with its tokenizer).
 
         Args:
-            text: Input text
+            api: API config (model path, device, batch size)
+            model_cfg: Model config the model was trained with
 
         Returns:
-            str: Preprocessed text
+            The predictor, on CPU if CUDA is asked for but unavailable
+
+        Raises:
+            ValueError: If the model's labels are not DEFAULT_EMOTION_LABELS
         """
-        return self.preprocessor.segment_text(text)
-
-    def _is_meaningful_text(self, text: str) -> bool:
-        """Kiểm tra text có đủ nội dung chữ để phân tích cảm xúc không.
-        Trả về False nếu text chỉ là ngày tháng, số, hoặc ký tự đặc biệt.
-        """
-        letter_count = sum(1 for c in text if unicodedata.category(c).startswith("L"))
-        return letter_count >= 5
-
-    def _empty_result(self, text: str, return_probabilities: bool = True) -> dict:
-        """Trả về kết quả rỗng cho text không có nội dung cảm xúc."""
-        result = {
-            "text": text,
-            "emotion": "Other",
-            "confidence": 0.0,
-            "sentiment_score": 0.0,
-            "intensity": 0.0,
-            "keywords": [],
-        }
-        if return_probabilities:
-            result["probabilities"] = {name: 0.0 for name in self.emotion_labels.values()}
-        return result
-
-    def _run_inference(self, text: str) -> np.ndarray:
-        """Preprocess, tokenize and run the model, returning the softmax probabilities."""
-        processed_text = self.preprocess_text(text)
-
-        inputs = self.tokenizer(
-            processed_text,
-            max_length=self.max_length,
-            padding="max_length",
-            truncation=True,
-            return_tensors="pt",
-        )
-        inputs = {k: v.to(self.device) for k, v in inputs.items()}
-
-        with torch.no_grad():
-            outputs = self.model(
-                input_ids=inputs["input_ids"], attention_mask=inputs["attention_mask"]
-            )
-
-        logits = outputs.logits if hasattr(outputs, "logits") else outputs
-        probs = torch.softmax(logits, dim=-1)
-        return probs.cpu().numpy()[0]
-
-    def _resolve_prediction(self, probs: np.ndarray, other_threshold: float) -> int:
-        """Pick the predicted label index, optionally falling back to "Other"."""
-        max_prob = float(np.max(probs))
-        if (
-            other_threshold > 0
-            and max_prob < other_threshold
-            and self.other_label_index is not None
-        ):
-            return self.other_label_index
-        return int(np.argmax(probs))
-
-    def _sentiment_score(self, probs: np.ndarray) -> float:
-        """FR-11: Sentiment score (-1.0 to +1.0) — weighted sum of emotion sentiments."""
-        score = float(
-            sum(
-                self.sentiment_scores.get(self.emotion_labels.get(i, ""), 0.0) * float(prob)
-                for i, prob in enumerate(probs)
-            )
-        )
-        return round(score, 4)
-
-    def _intensity(self, pred_emotion: str) -> float:
-        """FR-12: Intensity (0-100) — extremity of the predicted emotion.
-
-        Based on |sentiment_weight| × 100, so Other → 0 and Anger/Enjoyment → high,
-        regardless of model confidence.
-        """
-        extremity = abs(self.sentiment_scores.get(pred_emotion, 0.0))
-        return round(float(extremity * 100), 2)
-
-    def predict(
-        self,
-        text: str,
-        return_probabilities: bool = True,
-        other_threshold: float = 0.0,
-    ) -> dict:
-        """
-        Predict emotion for a single text
-
-        Args:
-            text: Input Vietnamese text
-            return_probabilities: Whether to return probabilities for all classes
-            other_threshold: If max(softmax) < threshold, predict "Other" instead.
-                             Set > 0 to catch low-confidence predictions as "Other"
-                             (e.g. 0.40 works well for this model).
-                             Default 0.0 = disabled (original argmax behavior).
-
-        Returns:
-            dict: Prediction results
-        """
-        # Guard: skip non-meaningful text (dates, numbers, etc.)
-        if not self._is_meaningful_text(text):
-            return self._empty_result(text, return_probabilities)
-
-        probs = self._run_inference(text)
-
-        pred_idx = self._resolve_prediction(probs, other_threshold)
-        pred_emotion = self.emotion_labels.get(pred_idx, str(pred_idx))
-
-        result = {
-            "text": text,
-            "emotion": pred_emotion,
-            "confidence": float(probs[pred_idx]),
-            "sentiment_score": self._sentiment_score(probs),
-            "intensity": self._intensity(pred_emotion),
-            # FR-13: Keyword extraction (3-10 keywords)
-            "keywords": self.keyword_extractor.extract(text, n=DEFAULT_KEYWORD_COUNT),
-        }
-
-        if return_probabilities:
-            result["probabilities"] = {
-                self.emotion_labels.get(i, str(i)): float(prob) for i, prob in enumerate(probs)
-            }
-
-        return result
-
-    def _split_sentences(self, text: str, min_length: int = 3) -> list[str]:
-        """Tách văn bản nhật ký thành danh sách câu."""
-        text = text.replace("\r\n", "\n").replace("\r", "\n")
-        parts = _SENT_SPLIT_RE.split(text)
-        return [p.strip() for p in parts if len(p.strip()) >= min_length]
-
-    def _aggregate_diary_results(self, results: list[dict]) -> dict:
-        """Tổng hợp kết quả phân tích từng câu thành kết quả chung cho toàn đoạn nhật ký."""
-        emotion_names = list(self.emotion_labels.values())
-
-        # Trọng số theo độ tin cậy của từng câu
-        weights = [r["confidence"] for r in results]
-        total_weight = sum(weights)
-        if total_weight == 0:
-            weights = [1.0] * len(results)
-            total_weight = float(len(results))
-
-        # Trung bình xác suất có trọng số
-        num_classes = len(emotion_names)
-        p_avg = [0.0] * num_classes
-        for w, r in zip(weights, results, strict=False):
-            for k, name in enumerate(emotion_names):
-                p_avg[k] += w * r["probabilities"].get(name, 0.0)
-        p_avg = [v / total_weight for v in p_avg]
-
-        best_idx = int(p_avg.index(max(p_avg)))
-        overall_emotion = emotion_names[best_idx]
-        overall_confidence = round(p_avg[best_idx], 4)
-
-        # Sentiment và intensity có trọng số
-        overall_sentiment = round(
-            sum(w * r["sentiment_score"] for w, r in zip(weights, results, strict=False))
-            / total_weight,
-            4,
-        )
-        overall_intensity = round(
-            sum(w * r["intensity"] for w, r in zip(weights, results, strict=False)) / total_weight,
-            2,
+        device = api.model.device
+        if device == "cuda" and not torch.cuda.is_available():
+            logger.warning("CUDA not available, using CPU")
+            device = "cpu"
+        path = api.model.path
+        model = AutoModelForSequenceClassification.from_pretrained(path, local_files_only=True)
+        labels = {int(k): v for k, v in model.config.id2label.items()}
+        if labels != DEFAULT_EMOTION_LABELS:
+            raise ValueError(f"{path} predicts labels {labels}, expected {DEFAULT_EMOTION_LABELS}")
+        tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
+        logger.info(f"Model loaded from {path} on {device}")
+        return cls(
+            model.to(device).eval(),
+            tokenizer,
+            model_cfg,
+            device=device,
+            max_batch_size=api.model.max_batch_size,
+            model_path=path,
         )
 
-        # Phân bố cảm xúc: trung bình xác suất có trọng số trên toàn đoạn
-        emotion_distribution = {name: round(p_avg[k], 2) for k, name in enumerate(emotion_names)}
+    def _segment(self, text: str) -> str:
+        """Word-segment a text the way the training data was."""
+        with self._segment_lock:
+            return self.preprocessor.preprocess_text(text, self.lowercase)
 
+    def _probabilities(self, segmented: list[str]) -> np.ndarray:
+        """Label probabilities (n, num_labels) of word-segmented texts, batched."""
+        chunks = []
+        for start in range(0, len(segmented), self.max_batch_size):
+            batch = self.tokenizer(
+                segmented[start : start + self.max_batch_size],
+                truncation=True,
+                max_length=self.max_length,
+                padding=True,
+                return_tensors="pt",
+            ).to(self.device)
+            with torch.inference_mode():
+                logits = self.model(**batch).logits
+            chunks.append(torch.softmax(logits.float(), dim=-1).cpu().numpy())
+        return np.concatenate(chunks)
+
+    @staticmethod
+    def _result(text: str, segmented: str, probs: np.ndarray) -> dict[str, Any]:
+        """Prediction of one text from its label probabilities."""
+        pred = int(probs.argmax())
         return {
-            "overall_emotion": overall_emotion,
-            "overall_confidence": overall_confidence,
-            "overall_sentiment": overall_sentiment,
-            "overall_intensity": overall_intensity,
-            "emotion_distribution": emotion_distribution,
+            "text": text,
+            "emotion": LABEL_NAMES[pred],
+            "confidence": float(probs[pred]),
+            "sentiment_score": sentiment_score(probs),
+            "intensity": intensity(probs, expression_level(text, segmented)),
+            "probabilities": dict(zip(LABEL_NAMES, probs.tolist(), strict=True)),
         }
 
-    def predict_diary(
-        self,
-        text: str,
-        other_threshold: float = 0.0,
-        min_sentence_length: int = 3,
-        keyword_count: int = 10,
-    ) -> dict:
+    def predict_batch(self, texts: list[str]) -> list[dict[str, Any]]:
         """
-        Phân tích cảm xúc cho toàn bộ đoạn nhật ký.
-
-        Tách đoạn nhật ký thành câu, dự đoán cảm xúc từng câu,
-        sau đó tổng hợp kết quả chung cho toàn bộ đoạn.
+        Predict the emotion, scores and keywords of each text.
 
         Args:
-            text: Văn bản nhật ký tiếng Việt (nhiều câu, có thể có xuống dòng).
-            other_threshold: Ngưỡng tin cậy tối thiểu, dưới ngưỡng thì trả về "Other".
-            min_sentence_length: Số ký tự tối thiểu để coi là câu hợp lệ.
-            keyword_count: Số từ khóa trích xuất từ toàn bộ đoạn (3-10).
+            texts: Vietnamese texts, at least one
 
         Returns:
-            dict với các trường: overall_emotion, overall_confidence, overall_sentiment,
-            overall_intensity, emotion_distribution, keywords, sentence_count, sentences.
+            One result per text, in order
         """
-        if not text.strip():
-            raise ValueError("Văn bản nhật ký không được rỗng")
-
-        sentences = self._split_sentences(text, min_length=min_sentence_length)
-        sentences = [s for s in sentences if self._is_meaningful_text(s)]
-        if not sentences:
-            raise ValueError("Không tìm thấy câu hợp lệ trong đoạn nhật ký")
-
-        results = [
-            self.predict(s, return_probabilities=True, other_threshold=other_threshold)
-            for s in sentences
+        segmented = [self._segment(text) for text in texts]
+        return [
+            self._result(text, seg, probs)
+            | {"keywords": self.keyword_extractor.extract(seg, n=DEFAULT_KEYWORD_COUNT)}
+            for text, seg, probs in zip(
+                texts, segmented, self._probabilities(segmented), strict=True
+            )
         ]
 
-        agg = self._aggregate_diary_results(results)
-        keywords = self.keyword_extractor.extract(text, n=keyword_count)
+    def predict(self, text: str) -> dict[str, Any]:
+        """predict_batch of a single text."""
+        return self.predict_batch([text])[0]
 
+    def predict_diary(self, text: str, keyword_count: int = 10) -> dict[str, Any]:
+        """
+        Analyse a whole diary: predict each sentence, then combine them.
+
+        The diary distribution is the mean of the sentence distributions weighted by each
+        sentence's confidence; the overall emotion, confidence and sentiment are read off that
+        mean. The overall intensity is the mean of the sentence intensities weighted by
+        confidence * (1 - p(Other)), so neutral sentences barely lower it.
+
+        Args:
+            text: Diary text, several sentences and line breaks allowed
+            keyword_count: Keywords extracted from the whole diary (3-10)
+
+        Returns:
+            overall_emotion, overall_confidence, overall_sentiment, overall_intensity,
+            emotion_distribution, keywords, sentence_count and the per-sentence results
+
+        Raises:
+            ValueError: If the text has no sentence (only whitespace)
+        """
+        sentences = split_sentences(text)
+        if not sentences:
+            raise ValueError("Không tìm thấy câu hợp lệ trong đoạn nhật ký")
+        segmented = [self._segment(s) for s in sentences]
+        probs = self._probabilities(segmented)
+        results = [
+            {"index": i, **self._result(sentence, seg, p)}
+            for i, (sentence, seg, p) in enumerate(zip(sentences, segmented, probs, strict=True))
+        ]
+        weights = probs.max(axis=1)
+        mean = weights @ probs / weights.sum()
+        top = int(mean.argmax())
+        emotional = weights * (1 - probs[:, OTHER_ID])
+        intensities = np.array([r["intensity"] for r in results])
         return {
-            "overall_emotion": agg["overall_emotion"],
-            "overall_confidence": agg["overall_confidence"],
-            "overall_sentiment": agg["overall_sentiment"],
-            "overall_intensity": agg["overall_intensity"],
-            "emotion_distribution": agg["emotion_distribution"],
-            "keywords": keywords,
+            "overall_emotion": LABEL_NAMES[top],
+            "overall_confidence": round(float(mean[top]), 4),
+            "overall_sentiment": sentiment_score(mean),
+            # Every weight is 0 only when every sentence is certainly Other, i.e. intensity 0.
+            "overall_intensity": (
+                round(float(emotional @ intensities / emotional.sum()), 2)
+                if emotional.sum()
+                else 0.0
+            ),
+            "emotion_distribution": {
+                name: round(float(p), 2) for name, p in zip(LABEL_NAMES, mean, strict=True)
+            },
+            "keywords": self.keyword_extractor.extract(self._segment(text), n=keyword_count),
             "sentence_count": len(results),
             "sentences": results,
         }
-
-    def predict_batch(
-        self,
-        texts: list[str],
-        return_probabilities: bool = True,
-    ) -> list[dict]:
-        """
-        Predict emotions for a batch of texts
-
-        Args:
-            texts: List of Vietnamese texts
-            return_probabilities: Whether to return probabilities
-
-        Returns:
-            list: List of prediction results
-        """
-        return [self.predict(text, return_probabilities=return_probabilities) for text in texts]

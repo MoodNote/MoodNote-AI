@@ -1,438 +1,82 @@
 # MoodNote AI - Vietnamese Emotion Classification
 
-PhoBERT-based emotion classification system for Vietnamese diary entries using the UIT-VSMEC dataset.
+Repo đang được xây lại từ đầu để bám sát Nội dung 1 & 2 của đề cương NCKH 2026
+("Nghiên cứu phân tích cảm xúc tiếng Việt và thuật toán gợi ý âm nhạc theo cảm
+xúc, nhận biết ngữ cảnh"): sinh dữ liệu nhật ký giả lập bằng LLM mã nguồn mở
+(Human-in-the-loop QA) + huấn luyện/đánh giá ablation mô hình PhoBERT trên
+UIT-VSMEC.
 
-## Overview
+Việc rebuild chia thành 7 phase tuần tự. **Phase 1-2 đã xong**: khung dự án,
+`src/utils/*` carry-forward, schema validate config, CI lint; tải + tiền xử lý UIT-VSMEC.
+**Phase 3**: code pipeline sinh dữ liệu + QA đã có, chờ chạy trên Colab và audit thủ công.
 
-This project fine-tunes PhoBERT (Vietnamese BERT) on the UIT-VSMEC dataset to classify Vietnamese text into 7 emotion categories:
+## Roadmap
 
-- **Enjoyment** (Vui vẻ)
-- **Sadness** (Buồn bã)
-- **Anger** (Tức giận)
-- **Fear** (Sợ hãi)
-- **Disgust** (Ghê tởm)
-- **Surprise** (Ngạc nhiên)
-- **Other** (Khác)
+1. ✅ Scaffold dự án + core utils (config, logger, emotion constants, metrics) + CI.
+2. ✅ Dữ liệu thật (UIT-VSMEC): tải + tiền xử lý, giữ nguyên split train/validation/test gốc.
+3. 🔧 Dữ liệu giả lập bằng LLM (Llama-3.1-8B-Instruct, Qwen3-8B) + Human-in-the-loop QA.
+4. Huấn luyện PhoBERT + ablation 3 kịch bản (real-only/synthetic-only/combined).
+5. Serving layer (inference/API), sửa công thức tính intensity.
+6. Mở rộng testing & CI (models/training/inference thật).
+7. Tài liệu cuối (methodology, kết quả) phục vụ báo cáo NCKH.
 
-## Features
-
-- PhoBERT-based emotion classification model
-- Vietnamese word segmentation preprocessing (critical for PhoBERT)
-- Automatic dataset download from Hugging Face
-- Training with Weights & Biases experiment tracking
-- Comprehensive evaluation metrics (F1-macro, F1-weighted, per-class metrics)
-- FastAPI REST API for inference
-- Confusion matrix visualization
-
-## Project Structure
-
-```
-MoodNote-AI/
-├── configs/                  # Configuration files
-│   ├── model_config.yaml
-│   ├── training_config.yaml
-│   └── api_config.yaml
-├── data/                     # Dataset directory
-│   ├── raw/                  # Raw downloaded data
-│   ├── processed/            # Preprocessed data
-│   └── cache/                # Cached tokenized data
-├── src/                      # Source code
-│   ├── data/                 # Data processing
-│   ├── models/               # Model definitions
-│   ├── training/             # Training logic
-│   ├── inference/            # Inference & API
-│   └── utils/                # Utilities
-├── scripts/                  # Executable scripts
-│   ├── train.py
-│   └── run_api.py
-├── models/                   # Saved models
-│   ├── checkpoints/
-│   └── best_model/
-└── logs/                     # Training logs
-```
-
-## Requirements
-
-- Python 3.11+
-- PyTorch 2.0+
-- CUDA (optional, for GPU training)
-
-## Installation
-
-### 1. Clone Repository
+## Chuẩn bị dữ liệu thật (UIT-VSMEC)
 
 ```bash
-cd MoodNote-AI
+.venv/Scripts/python.exe -m src.data.real.download_vsmec   # -> data/real/raw/{train,validation,test}.csv
+.venv/Scripts/python.exe -m src.data.real.preprocess       # -> data/real/processed/{train,validation,test}.csv
 ```
 
-### 2. Create Virtual Environment
+`data/real/processed/test.csv` là tập kiểm thử cố định cho cả 3 kịch bản ablation: chỉ ghi
+lần đầu, các lần chạy sau nếu kết quả khác sẽ báo lỗi thay vì ghi đè.
+
+## Sinh dữ liệu giả lập + kiểm định (phase 3)
+
+Sinh dữ liệu cần GPU: chạy `notebooks/datagen_colab.ipynb` trên Colab T4 (thử prompt → generate 2 model
+→ filter → cross-LLM audit → xuất phiếu audit). Output lưu trên Drive, mọi bước tự resume.
 
 ```bash
-python -m venv .venv
-
-# Windows
-.venv\Scripts\activate
-
-# Linux/Mac
-source .venv/bin/activate
+python -m src.data.synthetic.generate --model llama        # -> data/synthetic/raw/llama.jsonl (Colab)
+python -m src.data.synthetic.generate --model qwen         # -> data/synthetic/raw/qwen.jsonl  (Colab)
+python -m src.data.synthetic.filter                        # -> data/synthetic/filtered/{pool,dropped}.jsonl
+python -m src.qa.cross_llm_audit --auditor qwen            # Qwen chấm mẫu của Llama (Colab)
+python -m src.qa.cross_llm_audit --auditor llama           # Llama chấm mẫu của Qwen (Colab)
+python -m src.qa.manual_audit                              # -> data/synthetic/audit/{rater_a,rater_b}.csv
+python -m src.qa.acceptance_gate                           # -> reports/qa_report.json + data/synthetic/accepted/
 ```
 
-### 3. Install Dependencies
+Audit thủ công: tác giả và cộng tác viên điền cột `label` của phiếu mình một cách độc lập (1 trong 7 nhãn
+tiếng Anh), lưu dạng "CSV UTF-8", không sửa/xoá/đổi thứ tự dòng. Phiếu đánh số `stt`, không hiện id (id chứa
+nhãn sinh); gate tự ghép lại theo mẫu seeded. Gate yêu cầu Cohen's Kappa và tỉ lệ cross-LLM đạt ngưỡng
+`configs/qa_config.yaml`; không đạt thì không ghi `accepted/` — sửa prompt trong
+`src/data/synthetic/prompts.py`, cất `data/synthetic/` của đợt cũ sang chỗ khác rồi sinh lại từ đầu.
+
+## Chạy API (phase 5)
+
+API phục vụ MoodNote-Backend bằng model seed 42 của kịch bản `combined`, lần chạy ablation có kết quả
+ở `reports/ablation/combined_seed42.json` (run 2, đã sửa lỗi LayerNorm): tải thư mục Drive
+`MyDrive/MoodNote-AI/ablation/models/combined/` về `models/` (`config.json`, `model.safetensors`, tokenizer
+nằm thẳng trong `models/`), rồi chạy:
 
 ```bash
-pip install -r requirements.txt
+.venv/Scripts/python.exe -m pytest tests/test_served_model.py   # model tải về đúng là run đó (≥ 99% dự đoán VSMEC test khớp)
+.venv/Scripts/python.exe -m src.api.app                         # host/port/model/device: configs/api_config.yaml
 ```
 
-### 4. Setup Weights & Biases (Optional)
+Swagger ở `http://localhost:8000/docs`. Không tải được model thì API vẫn chạy, `/health` báo `degraded`
+và các endpoint dự đoán trả 503. Đặc tả + changelog: `docs/api-spec-ai-service.md` (bản tiếng Anh nằm
+ở repo MoodNote-Backend, `docs/api-spec/api-spec-ai-service.md`).
 
-If you want to use W&B for experiment tracking:
+## Chạy lint và test
 
 ```bash
-wandb login
+.venv/Scripts/python.exe -m ruff check .
+.venv/Scripts/python.exe -m ruff format --check .
+.venv/Scripts/python.exe -m pytest --cov=src --cov-report=term-missing
 ```
 
-Create a `.env` file:
-
-```bash
-cp .env.example .env
-# Edit .env and add your WANDB_API_KEY
-```
-
-## Quick Start
-
-### Step 1: Download Dataset
-
-```bash
-python -m src.data.download_dataset
-```
-
-This will download the UIT-VSMEC dataset from Hugging Face and save it to `data/raw/`.
-
-### Step 2: Preprocess Data
-
-```bash
-python -m src.data.preprocess
-```
-
-This applies Vietnamese word segmentation (critical for PhoBERT) and saves preprocessed data to `data/processed/`.
-
-**Note:** This step uses `pyvi` for word segmentation. Example:
-
-- Input: "Hôm nay tôi rất vui"
-- Output: "Hôm_nay tôi rất vui"
-
-### Step 3: Train Model
-
-```bash
-python scripts/train.py
-```
-
-Training options:
-
-```bash
-# Without W&B logging
-python scripts/train.py --no-wandb
-
-# Custom output directory
-python scripts/train.py --output-dir custom_checkpoints
-```
-
-Training will:
-
-- Load preprocessed data
-- Initialize PhoBERT model
-- Train for 5 epochs (default)
-- Evaluate on validation set
-- Save best model to `models/best_model/`
-- Generate confusion matrix
-
-**Expected Results:**
-
-- Accuracy: 55-65%
-- F1-Macro: 50-60%
-- F1-Weighted: 55-65%
-
-### Step 4: Run Inference API
-
-```bash
-python scripts/run_api.py
-```
-
-The API will be available at:
-
-- **API Endpoint:** http://localhost:8000
-- **Documentation:** http://localhost:8000/docs
-- **Health Check:** http://localhost:8000/health
-
-## API Usage
-
-### Single Prediction
-
-```bash
-curl -X POST "http://localhost:8000/predict" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "text": "Hôm nay tôi rất vui và hạnh phúc"
-  }'
-```
-
-Response:
-
-```json
-{
-	"text": "Hôm nay tôi rất vui và hạnh phúc",
-	"emotion": "Enjoyment",
-	"confidence": 0.92,
-	"probabilities": {
-		"Enjoyment": 0.92,
-		"Sadness": 0.03,
-		"Anger": 0.01,
-		"Fear": 0.01,
-		"Disgust": 0.01,
-		"Surprise": 0.01,
-		"Other": 0.01
-	}
-}
-```
-
-### Batch Prediction
-
-```bash
-curl -X POST "http://localhost:8000/predict/batch" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "texts": [
-      "Tôi rất vui",
-      "Tôi buồn lắm",
-      "Điều này khiến tôi tức giận"
-    ]
-  }'
-```
-
-### Python Client Example
-
-```python
-import requests
-
-# Single prediction
-response = requests.post(
-    "http://localhost:8000/predict",
-    json={"text": "Hôm nay tôi rất vui"}
-)
-result = response.json()
-print(f"Emotion: {result['emotion']}")
-print(f"Confidence: {result['confidence']:.2f}")
-
-# Batch prediction
-response = requests.post(
-    "http://localhost:8000/predict/batch",
-    json={
-        "texts": [
-            "Tôi vui quá",
-            "Tôi buồn",
-            "Tôi giận lắm"
-        ]
-    }
-)
-results = response.json()
-for pred in results['predictions']:
-    print(f"{pred['text']} -> {pred['emotion']}")
-```
-
-## Configuration
-
-### Model Configuration ([configs/model_config.yaml](configs/model_config.yaml))
-
-```yaml
-model:
-    name: "vinai/phobert-base-v2" # PhoBERT model
-    num_labels: 7 # Number of emotions
-    max_seq_length: 128 # Max sequence length
-    dropout: 0.1 # Dropout rate
-
-preprocessing:
-    segmenter: "pyvi" # Word segmenter
-    lowercase: false
-```
-
-### Training Configuration ([configs/training_config.yaml](configs/training_config.yaml))
-
-```yaml
-training:
-    learning_rate: 3e-5 # Learning rate
-    batch_size: 16 # Batch size
-    num_epochs: 5 # Number of epochs
-    warmup_steps: 500 # Warmup steps
-    weight_decay: 0.01 # Weight decay
-    fp16: true # Mixed precision
-
-wandb:
-    project: "moodnote-ai"
-    enabled: true
-```
-
-## Dataset
-
-**UIT-VSMEC** (Vietnamese Social Media Emotion Corpus)
-
-- **Source:** Hugging Face (`tridm/UIT-VSMEC`)
-- **Total samples:** 6,927 Vietnamese Facebook posts
-- **Splits:**
-    - Train: 5,550 samples
-    - Validation: 686 samples
-    - Test: 693 samples
-- **Labels:** 7 emotion classes
-
-## Model Architecture
-
-```
-PhoBERT Base v2 (vinai/phobert-base-v2)
-  ↓
-Mean pooling over non-padding tokens (768-dim)
-    ↓
-Dropout
-    ↓
-Linear (768 → 384)
-  ↓
-GELU + LayerNorm + Dropout
-  ↓
-Linear (384 → 7)
-    ↓
-Softmax
-```
-
-This project does not use the raw `[CLS]` vector as the only representation. It pools token embeddings with the attention mask, then applies a 2-layer classification head.
-
-**Parameters:** ~135M (PhoBERT-base)
-
-## Training Details
-
-- **Optimizer:** AdamW
-- **Learning Rate:** 3e-5
-- **Scheduler:** Linear with warmup
-- **Batch Size:** 16
-- **Epochs:** 5
-- **Mixed Precision:** FP16 (optional)
-- **Early Stopping:** Patience = 3
-
-## Evaluation Metrics
-
-The model is evaluated using:
-
-- **Accuracy:** Overall correctness
-- **F1-Macro:** Equal weight to all classes
-- **F1-Weighted:** Weighted by class frequency
-- **Per-class Precision/Recall/F1**
-- **Confusion Matrix**
-
-## Important Notes
-
-### Vietnamese Word Segmentation
-
-PhoBERT **requires** word-segmented input. This project uses `pyvi` for fast segmentation:
-
-- Input: "Hôm nay tôi học bài"
-- Output: "Hôm_nay tôi học bài"
-
-**Do not skip this step!** The model will not work correctly without proper word segmentation.
-
-### GPU Support
-
-The code automatically detects CUDA availability:
-
-```python
-# Training uses GPU if available
-python scripts/train.py  # Auto-detects GPU
-
-# Force CPU
-python scripts/train.py --device cpu
-```
-
-### Experiment Tracking
-
-Training metrics are logged to Weights & Biases by default. To disable:
-
-```bash
-python scripts/train.py --no-wandb
-```
-
-## Troubleshooting
-
-### Issue: "pyvi not found"
-
-```bash
-pip install pyvi
-```
-
-### Issue: "CUDA out of memory"
-
-Reduce batch size in [configs/training_config.yaml](configs/training_config.yaml):
-
-```yaml
-training:
-    batch_size: 8 # Reduce from 16
-```
-
-### Issue: "Dataset not found"
-
-Make sure you've downloaded and preprocessed the data:
-
-```bash
-python -m src.data.download_dataset
-python -m src.data.preprocess
-```
-
-### Issue: "Model not loaded" in API
-
-Ensure the model has been trained and saved to `models/best_model/`:
-
-```bash
-python scripts/train.py
-```
-
-## Development
-
-### Running Tests
-
-```bash
-pytest tests/
-```
-
-### Code Formatting
-
-```bash
-black src/ scripts/
-```
-
-## License
-
-This project is for educational purposes.
-
-## Acknowledgments
-
-- **PhoBERT:** [VinAI Research](https://github.com/VinAIResearch/PhoBERT)
-- **UIT-VSMEC Dataset:** [UIT NLP Group](https://nlp.uit.edu.vn/datasets)
-- **Hugging Face Transformers:** [Hugging Face](https://huggingface.co/)
-
-## Citation
-
-If you use this code, please cite:
-
-```bibtex
-@inproceedings{phobert,
-  title={PhoBERT: Pre-trained language models for Vietnamese},
-  author={Nguyen, Dat Quoc and Nguyen, Anh Tuan},
-  booktitle={Findings of EMNLP},
-  year={2020}
-}
-
-@article{uit-vsmec,
-  title={Emotion Recognition for Vietnamese Social Media Text},
-  author={Ho, Vong Anh and Nguyen, Duong Huynh-Cong and others},
-  year={2020}
-}
-```
-
-## Contact
-
-For questions or issues, please open an issue on GitHub.
+Cài môi trường: `pip install -r requirements.txt` (đầy đủ, gồm torch/transformers, cần cho test) hoặc
+`pip install -r requirements-dev.txt` (chỉ ruff, giống job lint của CI).
+
+Test không cần mạng/GPU; `tests/test_served_model.py` tự skip khi chưa có `models/`. Coverage chỉ in ra
+để đọc, không đặt ngưỡng. CI chạy 2 job: `lint` và `test`.

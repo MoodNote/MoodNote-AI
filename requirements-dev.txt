@@ -1,0 +1,4 @@
+# Lightweight dependency set for the CI lint job.
+# The CI test job installs the full requirements.txt (pytest included) instead.
+
+ruff==0.15.15

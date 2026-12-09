@@ -7,9 +7,9 @@
 torch==2.10.0
 transformers==5.3.0
 datasets==4.6.1
+huggingface_hub==1.6.0
 
 # Vietnamese NLP preprocessing
-vncorenlp==1.0.3
 pyvi==0.1.1
 
 # Training & Tracking
@@ -20,6 +20,12 @@ wandb==0.25.0
 pandas==3.0.1
 numpy==2.4.3
 scikit-learn==1.8.0
+scipy==1.17.1
+rapidfuzz==3.14.5
+openpyxl==3.1.5 # rater sheets CSV <-> Excel (src/qa/sheet_convert.py)
+
+# Synthetic data generation on Colab also needs bitsandbytes (4-bit);
+# notebooks/datagen_colab.ipynb installs and pins it there.
 
 # API & Serving
 fastapi==0.135.1
@@ -29,20 +35,15 @@ python-multipart==0.0.22
 
 # Utilities
 pyyaml==6.0.3
-python-dotenv==1.2.2
 tqdm==4.67.3
-matplotlib==3.10.8
-seaborn==0.13.2
 
-# Keyword extraction & augmentation
+# Keyword extraction
 yake==0.7.3
-deep_translator==1.11.4
-
-# Database
-pymongo==4.17.0
 
 # Development (linting, testing)
 ruff==0.15.15
 pytest==9.0.2
+pytest-cov==7.1.0 # CI coverage report (report-only, no threshold)
+pandas-stubs==3.0.5.260914 # type hints only, for Pylance/pyright
 httpx==0.28.1
 jupyter==1.1.1
