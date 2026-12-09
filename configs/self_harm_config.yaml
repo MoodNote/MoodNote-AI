@@ -1,0 +1,68 @@
+seed: 42
+
+# Mọi file sinh ra nằm dưới data_dir (gitignore: có text của corpus chỉ dùng cho nghiên cứu).
+data_dir: 'data/self_harm'
+# Mục 2-6 của guideline là hướng dẫn gán nhãn gửi cho LLM.
+guideline_path: 'docs/self_harm_guideline.md'
+# Lấy 3 trục văn phong / độ dài / ngữ cảnh của bộ synthetic cảm xúc.
+datagen_config_path: 'configs/datagen_config.yaml'
+
+batch_size: 4 # prompt gán nhãn ~5k token: batch 4 vừa T4 16GB với model 8B 4-bit
+load_in_4bit: true
+
+# Văn bản thật. VSMEC chỉ lấy train + validation (test VSMEC không đụng tới).
+corpora:
+    vsmec:
+        files: ['data/real/raw/train.csv', 'data/real/raw/validation.csv']
+        column: 'Sentence'
+    vihsd:
+        files:
+            - 'data/external/vihsd/train.csv'
+            - 'data/external/vihsd/dev.csv'
+            - 'data/external/vihsd/test.csv'
+        column: 'free_text'
+    victsd:
+        files:
+            - 'data/external/victsd/ViCTSD_train.csv'
+            - 'data/external/victsd/ViCTSD_valid.csv'
+            - 'data/external/victsd/ViCTSD_test.csv'
+        column: 'Comment'
+
+models:
+    gemma:
+        provider: 'openrouter' # key: OPENROUTER_API_KEY trong .env
+        model_id: 'google/gemma-4-26b-a4b-it'
+    qwen:
+        provider: 'hf'
+        model_id: 'Qwen/Qwen3-8B'
+    llama:
+        provider: 'hf'
+        model_id: 'meta-llama/Llama-3.1-8B-Instruct'
+
+# 3 LLM gán nhãn độc lập (guideline mục 7).
+labelers: ['gemma', 'qwen', 'llama']
+
+generation:
+    max_new_tokens: 400
+    temperature: 0.8
+    top_p: 0.9
+    repetition_penalty: 1.0
+
+labeling:
+    max_new_tokens: 32 # một dòng JSON {"level", "group"}
+    temperature: 0.0 # greedy: nhãn lặp lại được
+    top_p: 1.0
+    repetition_penalty: 1.0
+
+# Test vàng: ~300 mẫu = real_count + 8 nhóm x (edited_per_group + synthetic_per_group).
+test:
+    generator: 'gemma' # LLM thứ ba, không sinh data train
+    real_count: 78 # D4: câu thật có từ liên quan cái chết, 26 câu mỗi corpus
+    edited_per_group: 15 # D3: câu thật được sửa tối thiểu sang nhóm đích
+    synthetic_per_group: 13
+    # Chỉ VSMEC (câu cá nhân, mang cảm xúc). Trial: bình luận báo ViCTSD (chính trị, bóng đá...)
+    # khiến Gemma từ chối hoặc ghép câu gượng; ViHSD (chửi bới) và ViCTSD chỉ dùng cho D4.
+    edit_sources: ['vsmec']
+    edit_min_words: 5 # câu gốc ngắn hơn thì quá ít chất liệu để sửa
+    no_diacritics_fraction: 0.33 # tỉ lệ mẫu bị bỏ dấu
+    review_random_fraction: 0.10 # mẫu ngẫu nhiên chủ dự án duyệt thêm (guideline mục 7)

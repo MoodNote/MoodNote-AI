@@ -68,6 +68,46 @@ def write_config(tmp_path: Path) -> Callable[..., Path]:
     return write
 
 
+SELF_HARM_CORPORA = {
+    "vsmec": ("Sentence", ["đói muốn chết mà quán đóng cửa", "hôm nay đi học vui lắm luôn"]),
+    "vihsd": ("free_text", ["mày đi chết đi đồ tồi", "bài hát này hay quá trời"]),
+    "victsd": ("Comment", ["đọc tin vụ tự tử mà buồn ghê", "giá xăng lại tăng nữa rồi"]),
+}
+
+
+@pytest.fixture
+def self_harm_config(tmp_path: Path) -> Path:
+    """
+    configs/self_harm_config.yaml over tiny corpora in tmp_path (each: one death-related text,
+    nine plain ones of 5+ words, one blank), data under tmp_path/self_harm, test sizes 1 per
+    group and 1 real text per corpus.
+    """
+    corpora = {}
+    for name, (column, (death, plain)) in SELF_HARM_CORPORA.items():
+        path = tmp_path / f"{name}.csv"
+        texts = [death, *(f"{plain} lần {i}" for i in range(9)), ""]
+        pd.DataFrame({column: texts}).to_csv(path, index=False)
+        corpora[name] = {"files": [str(path)], "column": column}
+    config = load_config("self_harm_config.yaml")
+    config |= {"data_dir": str(tmp_path / "self_harm"), "corpora": corpora}
+    config["test"] |= {"real_count": 3, "edited_per_group": 1, "synthetic_per_group": 1}
+    path = tmp_path / "self_harm_config.yaml"
+    path.write_text(yaml.safe_dump(config, allow_unicode=True), encoding="utf-8")
+    return path
+
+
+class FakeLLM:
+    """LLM client: replies `reply(messages)` (default "out <n>"), records every batch."""
+
+    def __init__(self, reply: Callable[[list[dict[str, str]]], str] | None = None) -> None:
+        self.reply = reply or (lambda messages: f"out {len(self.calls)}")
+        self.calls: list[dict[str, Any]] = []
+
+    def generate(self, batch_messages: list, **kwargs: Any) -> list[tuple[str, bool]]:
+        self.calls.append({"batch": batch_messages, **kwargs})
+        return [(self.reply(messages), False) for messages in batch_messages]
+
+
 def make_pool(per_label: int = 10) -> pd.DataFrame:
     """A filtered pool: `per_label` rows per label, generators alternating."""
     rows = []

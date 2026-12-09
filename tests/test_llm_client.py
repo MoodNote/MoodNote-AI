@@ -1,10 +1,13 @@
+import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
 import torch
 from transformers import BatchEncoding
 
-from src.data.synthetic.llm_client import HFClient
+from src.data.synthetic import llm_client
+from src.data.synthetic.llm_client import HFClient, OpenRouterClient, dotenv_value, make_client
 
 MESSAGES = [{"role": "user", "content": "Viết một đoạn nhật ký."}]
 EOS = 2
@@ -151,3 +154,158 @@ def test_generate_is_greedy_at_temperature_zero(load, temperature, sampling):
         "pad_token_id": FakeTokenizer.pad_token_id,
     }
     assert calls["seeds"] == [7]
+
+
+def test_make_client_picks_the_client_of_the_provider(load, monkeypatch):
+    load(FakeTokenizer(), FakeCausalLM([[EOS]]))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test")
+
+    assert isinstance(make_client("openrouter", "google/gemma"), OpenRouterClient)
+    assert isinstance(make_client("hf", "org/model"), HFClient)
+
+
+# ------------------------------------------------------------------------------- OpenRouter
+
+
+def _reply(content: str | None = "Nhật ký", finish_reason: str = "stop") -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={"choices": [{"message": {"content": content}, "finish_reason": finish_reason}]},
+    )
+
+
+@pytest.fixture
+def openrouter(monkeypatch):
+    """
+    Build an OpenRouterClient (key sk-test) whose requests go to `handler(request)`.
+    Returns a function taking the handler and returning (client, requests, sleeps).
+    """
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test")
+    sleeps: list[float] = []
+    monkeypatch.setattr(llm_client.time, "sleep", sleeps.append)
+
+    def build(handler):
+        requests: list[httpx.Request] = []
+
+        def record(request):
+            requests.append(request)
+            return handler(request)
+
+        client = OpenRouterClient("google/gemma")
+        client._http = httpx.Client(
+            transport=httpx.MockTransport(record), headers=client._http.headers
+        )
+        return client, requests, sleeps
+
+    return build
+
+
+def test_openrouter_sends_one_private_request_per_chat(openrouter):
+    replies = iter([_reply("Một"), _reply("Hai", finish_reason="length")])
+    client, requests, _ = openrouter(lambda request: next(replies))
+
+    outputs = client.generate(
+        [MESSAGES, MESSAGES], max_new_tokens=50, temperature=0.8, top_p=0.9, seed=7
+    )
+
+    assert outputs == [("Một", False), ("Hai", True)]
+    assert len(requests) == 2
+    assert str(requests[0].url) == llm_client.OPENROUTER_URL
+    assert requests[0].headers["Authorization"] == "Bearer sk-test"
+    assert json.loads(requests[0].content) == {
+        "model": "google/gemma",
+        "messages": MESSAGES,
+        "max_tokens": 50,
+        "temperature": 0.8,
+        "top_p": 0.9,
+        "repetition_penalty": 1.0,
+        "seed": 7,
+        "reasoning": {"enabled": False},
+        "provider": {"zdr": True, "data_collection": "deny"},
+    }
+
+
+def test_openrouter_empty_content_is_an_empty_reply(openrouter):
+    client, _, _ = openrouter(lambda request: _reply(None))
+
+    assert client.generate([MESSAGES], max_new_tokens=5) == [("", False)]
+
+
+def test_openrouter_retries_rate_limits_server_and_network_errors(openrouter):
+    def flaky():
+        yield httpx.Response(429)
+        yield httpx.Response(503)
+        raise httpx.ConnectError("down")
+
+    responses = flaky()
+
+    def handler(request):
+        try:
+            return next(responses)
+        except StopIteration:
+            return _reply("Được")
+
+    client, requests, sleeps = openrouter(handler)
+
+    assert client.generate([MESSAGES], max_new_tokens=5) == [("Được", False)]
+    assert len(requests) == 4
+    assert sleeps == [2, 4, 8]
+
+
+def test_openrouter_gives_up_after_the_last_attempt(openrouter):
+    client, requests, sleeps = openrouter(lambda request: httpx.Response(500))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        client.generate([MESSAGES], max_new_tokens=5)
+    assert len(requests) == llm_client.OPENROUTER_ATTEMPTS
+    assert sleeps == [2, 4, 8]
+
+
+def test_openrouter_does_not_retry_a_client_error(openrouter):
+    client, requests, sleeps = openrouter(lambda request: httpx.Response(401))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        client.generate([MESSAGES], max_new_tokens=5)
+    assert (len(requests), sleeps) == (1, [])
+
+
+def test_openrouter_reports_a_provider_error_without_choices(openrouter):
+    client, _, _ = openrouter(
+        lambda request: httpx.Response(200, json={"error": {"message": "no provider"}})
+    )
+
+    with pytest.raises(RuntimeError, match="no provider"):
+        client.generate([MESSAGES], max_new_tokens=5)
+
+
+def test_openrouter_reads_the_key_from_dotenv(monkeypatch, tmp_path):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("OTHER=1\nOPENROUTER_API_KEY='sk-file'\n", encoding="utf-8")
+
+    assert OpenRouterClient("m")._http.headers["Authorization"] == "Bearer sk-file"
+
+
+def test_openrouter_without_a_key(monkeypatch, tmp_path):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(RuntimeError, match="OPENROUTER_API_KEY"):
+        OpenRouterClient("m")
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (None, None),
+        ('A=1\nKEY = "v" \n', "v"),
+        ("KEY=\n", None),
+        ("# KEY\nKEYS=1\n", None),
+    ],
+)
+def test_dotenv_value(tmp_path, content, expected):
+    path = tmp_path / ".env"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+
+    assert dotenv_value("KEY", path) == expected

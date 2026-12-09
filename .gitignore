@@ -21,6 +21,10 @@ data/merged/
 data/cache/
 data/real/
 data/ablation/
+# Third-party corpora (ViHSD, ViCTSD): research-only, not redistributed
+data/external/
+# Self-harm data (and trials) holds text from those corpora and VSMEC
+data/self_harm*/
 # Synthetic: raw generations and the filtered pool are regenerable intermediates; the rater
 # sheets (audit/) and the accepted dataset are research outputs and stay tracked.
 data/synthetic/raw/
@@ -64,7 +68,9 @@ nul
 .codegraph
 
 #Document
-docs
+docs/*
+# Annotation guideline of the self-harm data: part of the method, versioned with it
+!docs/self_harm_guideline.md
 
 best_model
 

@@ -6,6 +6,7 @@ from src.utils.config_schema import (
     DatagenConfig,
     ModelConfig,
     QAConfig,
+    SelfHarmConfig,
     TrainingConfig,
     load_validated_configs,
 )
@@ -84,3 +85,23 @@ def test_manual_audit_needs_two_raters():
     config["manual_audit"]["raters"] = ["rater_a"]
     with pytest.raises(ValidationError, match="2 raters"):
         QAConfig.model_validate(config)
+
+
+def test_self_harm_config_validates():
+    SelfHarmConfig.from_yaml(CONFIG_DIR / "self_harm_config.yaml")
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        (lambda c: c["labelers"].append("gpt"), "not in models: \\['gpt'\\]"),
+        (lambda c: c["test"].update(generator="claude"), "not in models: \\['claude'\\]"),
+        (lambda c: c["test"].update(edit_sources=["reddit"]), "not in corpora: \\['reddit'\\]"),
+        (lambda c: c["models"]["gemma"].update(provider="azure"), "provider"),
+    ],
+)
+def test_self_harm_names_must_exist(change, error):
+    config = load_config("self_harm_config.yaml")
+    change(config)
+    with pytest.raises(ValidationError, match=error):
+        SelfHarmConfig.model_validate(config)

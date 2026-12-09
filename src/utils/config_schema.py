@@ -260,6 +260,62 @@ class QAConfig(_Strict):
     acceptance: AcceptanceParams
 
 
+# ----------------------------------------------------------------------- self_harm_config.yaml
+
+
+class CorpusParams(_Strict):
+    files: list[str]
+    column: str
+
+
+class LLMSpec(_Strict):
+    provider: Literal["openrouter", "hf"]
+    model_id: str
+
+
+class SamplingParams(_Strict):
+    max_new_tokens: int
+    temperature: float
+    top_p: float
+    repetition_penalty: float
+
+
+class SelfHarmTestParams(_Strict):
+    generator: str
+    real_count: int
+    edited_per_group: int
+    synthetic_per_group: int
+    edit_sources: list[str]
+    edit_min_words: int
+    no_diacritics_fraction: float
+    review_random_fraction: float
+
+
+class SelfHarmConfig(_Strict):
+    seed: int
+    data_dir: str
+    guideline_path: str
+    datagen_config_path: str
+    batch_size: int
+    load_in_4bit: bool
+    corpora: dict[str, CorpusParams]
+    models: dict[str, LLMSpec]
+    labelers: list[str]
+    generation: SamplingParams
+    labeling: SamplingParams
+    test: SelfHarmTestParams
+
+    @model_validator(mode="after")
+    def _names_are_consistent(self) -> Self:
+        unknown_models = {*self.labelers, self.test.generator} - set(self.models)
+        if unknown_models:
+            raise ValueError(f"labelers/test.generator not in models: {sorted(unknown_models)}")
+        unknown_corpora = set(self.test.edit_sources) - set(self.corpora)
+        if unknown_corpora:
+            raise ValueError(f"test.edit_sources not in corpora: {sorted(unknown_corpora)}")
+        return self
+
+
 # ------------------------------------------------------------------------------------ loading
 
 
