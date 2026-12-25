@@ -76,3 +76,5 @@ Makefile
 *.txt
 # Data file read by src/utils/keyword_extractor.py
 !src/utils/vietnamese_stopwords.txt
+# Runtime pins, installed by the Dockerfile
+!requirements-serve.txt

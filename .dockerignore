@@ -1,0 +1,6 @@
+# Allowlist: .env, data/ and models/ must never end up in the image.
+*
+!src
+!configs
+!requirements-serve.txt
+**/__pycache__
