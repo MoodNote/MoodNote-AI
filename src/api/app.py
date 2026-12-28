@@ -27,7 +27,7 @@ from .schemas import (
     PredictionResponse,
 )
 
-API_VERSION = "1.1.0"
+API_VERSION = "1.2.0"
 API_CONFIG = "configs/api_config.yaml"
 MODEL_CONFIG = "configs/model_config.yaml"
 
@@ -145,8 +145,8 @@ def predict_batch(body: BatchPredictionRequest, request: Request) -> dict[str, A
 @app.post("/predict/diary", tags=["Prediction"], response_model=Envelope[DiaryAnalysisResponse])
 def predict_diary(body: DiaryAnalysisRequest, request: Request) -> dict[str, Any]:
     """
-    Phân tích cảm xúc cho toàn bộ đoạn nhật ký: tách câu, phân loại từng câu, rồi tổng hợp
-    kết quả chung cho cả đoạn kèm kết quả từng câu.
+    Phân tích cảm xúc cho toàn bộ đoạn nhật ký: dự đoán cảm xúc chung trên cả đoạn, kèm kết quả
+    phân loại từng câu.
     """
     predictor = _predictor(request)
     try:

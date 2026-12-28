@@ -185,6 +185,20 @@ class EmotionPredictor:
             chunks.append(torch.softmax(logits.float(), dim=-1).cpu().numpy())
         return np.concatenate(chunks)
 
+    def _diary_probabilities(self, segmented: str) -> np.ndarray:
+        """
+        Label probabilities (num_labels,) of a whole word-segmented diary.
+
+        A diary past the model's input length is cut into consecutive blocks that fit; their
+        probabilities are averaged by length, so a short last block does not count as much as a
+        full one.
+        """
+        limit = self.max_length - 2  # besides <s> and </s>
+        tokens = self.tokenizer.tokenize(segmented)
+        blocks = [tokens[i : i + limit] for i in range(0, len(tokens), limit)]
+        probs = self._probabilities([self.tokenizer.convert_tokens_to_string(b) for b in blocks])
+        return np.average(probs, axis=0, weights=[len(b) for b in blocks])
+
     @staticmethod
     def _result(text: str, segmented: str, probs: np.ndarray) -> dict[str, Any]:
         """Prediction of one text from its label probabilities."""
@@ -223,12 +237,12 @@ class EmotionPredictor:
 
     def predict_diary(self, text: str, keyword_count: int = 10) -> dict[str, Any]:
         """
-        Analyse a whole diary: predict each sentence, then combine them.
+        Analyse a whole diary, and each of its sentences.
 
-        The diary distribution is the mean of the sentence distributions weighted by each
-        sentence's confidence; the overall emotion, confidence and sentiment are read off that
-        mean. The overall intensity is the mean of the sentence intensities weighted by
-        confidence * (1 - p(Other)), so neutral sentences barely lower it.
+        The overall emotion, confidence, sentiment and distribution are predicted from the whole
+        text, the unit the model was trained on. The overall intensity is the mean of the
+        sentence intensities weighted by confidence * (1 - p(Other)), so neutral sentences barely
+        lower it.
 
         Args:
             text: Diary text, several sentences and line breaks allowed
@@ -244,21 +258,21 @@ class EmotionPredictor:
         sentences = split_sentences(text)
         if not sentences:
             raise ValueError("Không tìm thấy câu hợp lệ trong đoạn nhật ký")
+        diary = self._segment(text)
+        overall = self._diary_probabilities(diary)
+        top = int(overall.argmax())
         segmented = [self._segment(s) for s in sentences]
         probs = self._probabilities(segmented)
         results = [
             {"index": i, **self._result(sentence, seg, p)}
             for i, (sentence, seg, p) in enumerate(zip(sentences, segmented, probs, strict=True))
         ]
-        weights = probs.max(axis=1)
-        mean = weights @ probs / weights.sum()
-        top = int(mean.argmax())
-        emotional = weights * (1 - probs[:, OTHER_ID])
+        emotional = probs.max(axis=1) * (1 - probs[:, OTHER_ID])
         intensities = np.array([r["intensity"] for r in results])
         return {
             "overall_emotion": LABEL_NAMES[top],
-            "overall_confidence": round(float(mean[top]), 4),
-            "overall_sentiment": sentiment_score(mean),
+            "overall_confidence": round(float(overall[top]), 4),
+            "overall_sentiment": sentiment_score(overall),
             # Every weight is 0 only when every sentence is certainly Other, i.e. intensity 0.
             "overall_intensity": (
                 round(float(emotional @ intensities / emotional.sum()), 2)
@@ -266,9 +280,9 @@ class EmotionPredictor:
                 else 0.0
             ),
             "emotion_distribution": {
-                name: round(float(p), 2) for name, p in zip(LABEL_NAMES, mean, strict=True)
+                name: round(float(p), 2) for name, p in zip(LABEL_NAMES, overall, strict=True)
             },
-            "keywords": self.keyword_extractor.extract(self._segment(text), n=keyword_count),
+            "keywords": self.keyword_extractor.extract(diary, n=keyword_count),
             "sentence_count": len(results),
             "sentences": results,
         }

@@ -111,6 +111,13 @@ class FakeTokenizer:
         ]
         return BatchEncoding({"input_ids": torch.tensor(ids).unsqueeze(1)})
 
+    def tokenize(self, text: str) -> list[str]:
+        """One token per word."""
+        return text.split()
+
+    def convert_tokens_to_string(self, tokens: list[str]) -> str:
+        return " ".join(tokens)
+
 
 class FakeModel(torch.nn.Module):
     """Logit 3 for the label FakeTokenizer encoded, 0 for the others; records each batch size."""
