@@ -119,7 +119,20 @@ def test_predict_batch_keeps_order_across_forward_passes(predictor):
     assert predictor.model.batch_sizes == [2, 2, 1]
 
 
-def test_predict_diary_combines_sentences(predictor):
+def test_predict_diary_reads_the_overall_emotion_off_the_whole_text(predictor):
+    text = "Sáng nay buồn lắm. Chiều đi chơi vui. Tối buồn tiếp.\n12/05"
+    result = predictor.predict_diary(text)
+    whole = predictor.predict(text)
+    # FakeTokenizer labels a text holding both keywords Enjoyment; most sentences are Sadness.
+    assert result["overall_emotion"] == whole["emotion"] == "Enjoyment"
+    assert result["overall_confidence"] == round(whole["confidence"], 4)
+    assert result["overall_sentiment"] == whole["sentiment_score"]
+    assert result["emotion_distribution"] == {
+        name: round(p, 2) for name, p in whole["probabilities"].items()
+    }
+
+
+def test_predict_diary_scores_each_sentence(predictor):
     result = predictor.predict_diary("Sáng nay buồn lắm. Chiều đi chơi vui. Tối buồn tiếp.\n12/05")
     assert result["sentence_count"] == 4
     assert [s["index"] for s in result["sentences"]] == [0, 1, 2, 3]
@@ -129,11 +142,6 @@ def test_predict_diary_combines_sentences(predictor):
         "Sadness",
         "Other",
     ]
-    # Equal confidences, so the diary distribution is the plain mean of the sentences.
-    other = (P_TOP + 3 * P_REST) / 4
-    assert result["overall_emotion"] == "Sadness"
-    assert result["overall_confidence"] == pytest.approx((2 * P_TOP + 2 * P_REST) / 4, abs=1e-4)
-    assert result["emotion_distribution"]["Other"] == round(other, 2)
     # Intensity weights: confidence (equal here) * (1 - p(Other)), so the date line barely counts.
     emotional, neutral = 1 - P_REST, 1 - P_TOP
     weighted = [(emotional, 0.75), (emotional, 0.55), (emotional, 0.55), (neutral, 0.55)]
@@ -141,30 +149,62 @@ def test_predict_diary_combines_sentences(predictor):
     assert result["overall_intensity"] == pytest.approx(expected, abs=0.01)
 
 
-def test_predict_diary_weights_sentences_by_confidence(predictor, monkeypatch):
-    sure = distribution(Sadness=0.9, Other=0.1)
-    unsure = distribution(Enjoyment=0.5, Fear=0.3, Other=0.2)
-    monkeypatch.setattr(predictor, "_probabilities", lambda segmented: np.stack([sure, unsure]))
+def test_long_diary_is_cut_into_blocks_weighted_by_length(predictor, monkeypatch):
+    predictor.max_length = 6  # 4 tokens per block, besides <s> and </s>
+    sad = distribution(Sadness=0.6, Other=0.4)
+    happy = distribution(Enjoyment=0.9, Other=0.1)
+    calls = []
 
-    result = predictor.predict_diary("Buồn. Vui.")
+    def probabilities(segmented):
+        calls.append(segmented)
+        return np.stack([sad, happy])
 
-    mean = (0.9 * sure + 0.5 * unsure) / 1.4
-    assert result["overall_emotion"] == "Sadness"
-    assert result["overall_confidence"] == round(mean[LABEL2ID["Sadness"]], 4)  # plain mean: 0.45
+    monkeypatch.setattr(predictor, "_probabilities", probabilities)
+
+    # 2 blocks and 2 sentences, so the stub also fits the per-sentence pass.
+    result = predictor.predict_diary("a b c. d e")
+
+    assert calls[0] == ["a b c .", "d e"]
+    mean = (4 * sad + 2 * happy) / 6
+    assert result["overall_emotion"] == "Sadness"  # the plain mean says Enjoyment
+    assert result["overall_confidence"] == round(mean[LABEL2ID["Sadness"]], 4)
     assert result["emotion_distribution"] == {
         name: round(p, 2) for name, p in zip(LABEL_NAMES, mean, strict=True)
     }
 
 
-def test_long_text_is_truncated_to_max_seq_length(tiny_phobert):
-    predictor = EmotionPredictor(
-        AutoModelForSequenceClassification.from_pretrained(tiny_phobert).eval(),
-        AutoTokenizer.from_pretrained(tiny_phobert),
+def test_long_diary_blocks_fit_the_model_with_no_word_lost(tiny_phobert, monkeypatch):
+    predictor = tiny_predictor(tiny_phobert)
+    blocks = []
+    run = predictor._probabilities
+    monkeypatch.setattr(
+        predictor, "_probabilities", lambda segmented: blocks.append(segmented) or run(segmented)
+    )
+    words = ["vui"] * 200 + ["met"] * 200  # 3 letter tokens each, no punctuation
+
+    predictor.predict_diary(" ".join(words))
+
+    diary = blocks[0]
+    assert len(diary) == 5  # 1200 tokens, 254 per block
+    assert all(len(predictor.tokenizer.tokenize(b)) <= 256 for b in diary)
+    letters = "".join(diary).replace(" ", "").replace("@@", "").replace("_", "")
+    assert letters == "".join(words)
+
+
+def tiny_predictor(path):
+    """EmotionPredictor over the tiny_phobert checkpoint, with its real tokenizer."""
+    return EmotionPredictor(
+        AutoModelForSequenceClassification.from_pretrained(path).eval(),
+        AutoTokenizer.from_pretrained(path),
         ModelConfig.model_validate(load_config("model_config.yaml")),
         device="cpu",
         max_batch_size=2,
-        model_path=str(tiny_phobert),
+        model_path=str(path),
     )
+
+
+def test_long_text_is_truncated_to_max_seq_length(tiny_phobert):
+    predictor = tiny_predictor(tiny_phobert)
     # ~1200 letter tokens: past the model's 258 positions unless cut at max_seq_length (256).
     result = predictor.predict("vui " * 400)
     assert sum(result["probabilities"].values()) == pytest.approx(1.0)
