@@ -2,7 +2,18 @@ name: CI
 
 on:
   push:
+    branches: [main]
+    # Documentation alone does not redeploy.
+    paths-ignore: ['docs/**', '**.md']
   pull_request:
+
+# On main runs queue up: a deploy is never cut short, and commits go live in order.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
 
 jobs:
   lint:
@@ -50,3 +61,72 @@ jobs:
       # Coverage is printed per file for reading, not enforced.
       - name: Pytest
         run: pytest --cov=src --cov-report=term-missing
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: moodnote-ai
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # The model is not in the repository, so this only proves that the API starts: /health
+      # answers 200 without one.
+      - name: Start the API and wait for /health
+        run: |
+          docker run -d --name ai -p 8000:8000 moodnote-ai
+          curl --fail --silent --show-error --max-time 5 \
+            --retry 30 --retry-delay 2 --retry-all-errors http://localhost:8000/health
+
+      - name: API logs
+        if: failure()
+        run: docker logs ai
+
+      # The deploy job pulls this: production runs what was just tested.
+      - name: Push the image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          IMAGE: ghcr.io/moodnote/moodnote-ai
+        run: |
+          echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker tag moodnote-ai "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:$GITHUB_SHA"
+
+  deploy:
+    name: Deploy to production
+    needs: [lint, test, docker]
+    # Off until the repository variable DEPLOY_HOST is set
+    # (MoodNote-Backend/docs/deploy.md).
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_HOST != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      # The key can only start docker/deploy.sh; the token lets the server pull.
+      - name: Deploy over ssh
+        env:
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          install -m 700 -d ~/.ssh
+          echo "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          (umask 077 && echo "$DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519)
+          echo "$GITHUB_TOKEN" | ssh -T -o ServerAliveInterval=15 "root@$DEPLOY_HOST" "$GITHUB_SHA"
